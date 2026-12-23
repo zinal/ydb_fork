@@ -4,17 +4,18 @@ Technical specification, development plan and test plan.
 
 | | |
 |---|---|
-| Status | Revision 3, after two independent design reviews. No code has been written. |
+| Status | Revision 4, after three independent design reviews. No code has been written. |
 | Code studied | `ydb_fork`, commit `816105563049e2e59be9d2db34d613e106dda27a` (Dec 23, 2026) |
 | Audience | Engineers who know YDB BlobStorage |
-| What changed after the reviews | [Appendix D](#appendix-d-changes-after-the-reviews) |
+| What changed after the reviews | [Appendix D](#appendix-d-changes-after-the-reviews) for revisions 2 and 3, [Appendix E](#appendix-e-revision-4-remarks-r1-to-r10) for revision 4 |
 
 **How to read the claims.** Statements about today's behaviour carry a tag:
 
 - **[code]**: read in the commit above. Appendix A gives the file and symbol.
-- **[exp]**: observed in an experiment. Appendix B gives the setup and the numbers. The YDB runs used the released `ydbd` 25.2.1.26, not this commit. The filesystem runs used small loopback images. The quota runs used the original tracker headers of this commit in a stand-alone program. They show behaviour, not production performance.
-- **[model]**: result of a small simulation of the rules proposed here (Appendix B.11). It shows that the rules fit together, not that an implementation is correct.
+- **[exp]**: observed in an experiment. Appendix B gives the setup and the numbers. The YDB runs used the released `ydbd` 25.2.1.26, not this commit. The filesystem runs used small loopback images. The quota runs used the original tracker headers of this commit in a stand-alone program. They show behaviour, not production performance. No experiment used a real SATA or NVMe device.
+- **[model]**: result of a small simulation of the rules proposed here (Appendix B.11 and B.13). It shows that the rules fit together, not that an implementation is correct.
 - **[kernel]**: documented Linux, ext4 or XFS behaviour that was not checked for this document.
+- **[unmeasured]**: an expectation, mostly about performance, that nobody has tested yet. Section 18 names the measurement that will decide it.
 
 Everything without a tag in Part 1, sections 4 to 15, is a proposal. **v1** marks what the first production-ready version must have; **later** marks improvements. "FileSet" and all new class, option and counter names are working names.
 
@@ -27,6 +28,7 @@ Everything without a tag in Part 1, sections 4 to 15, is a proposal. **v1** mark
 - [Appendix B. Experiments](#appendix-b-experiments)
 - [Appendix C. Sizing arithmetic](#appendix-c-sizing-arithmetic)
 - [Appendix D. Changes after the reviews](#appendix-d-changes-after-the-reviews)
+- [Appendix E. Revision 4: remarks R1 to R10](#appendix-e-revision-4-remarks-r1-to-r10)
 
 ---
 
@@ -50,6 +52,8 @@ The PDisk keeps its chunk numbering, its log format and its protocol with VDisk.
 | D8 | 12 free chunks are kept as real files for compaction and system writes. Ordinary user writes cannot take them, however small the pool becomes | Compaction can still free space after somebody else has filled the filesystem |
 | D9 | ext4 and XFS only in v1 | The guarantee in D2 depends on `fallocate` really reserving blocks |
 | D10 | Block-device PDisks keep their on-disk format byte for byte and their I/O path. Shared code changes only where section 15.2 says so | Little risk for existing installations |
+| D11 | Every write uses `O_DIRECT \| O_SYNC`, and new chunk files are not filled with zeros | These are the safe defaults. `O_DSYNC` and a zero fill could be faster, but nobody has measured them on real SATA or NVMe devices (section 16.1) |
+| D12 | Chunk files are opened before a request enters the device queue, never on the submit thread | One slow `open` would otherwise delay every later operation of the PDisk, including log writes |
 
 ## 2. Goals, non-goals and requirements
 
@@ -119,8 +123,10 @@ The system area needs a second chunk from about 67,600 chunks: 2.1 TiB of logica
 - A regular file is treated as a block device. `FormatPDisk` sets its size with `ftruncate`, or uses the existing size. The result is one sparse file of fixed size **[code]**.
 - A directory is rejected: "neither file nor block device" **[code]**.
 - I found no `fallocate`, hole punching or `statvfs` in the PDisk or its I/O library. Trim is the `BLKDISCARD` ioctl, which regular files do not support, so freed space is never returned to the filesystem **[code]**. After a table was dropped and 90 chunks (about 3 GiB) were freed, the PDisk file still occupied 4 GiB **[exp]**.
-- `FlushAsync` is an ordering barrier, not an `fsync`. Durability comes from `O_SYNC` **[code]**.
+- **`FlushAsync` is an ordering barrier, not an `fsync`.** It submits a read of zero bytes, which completes when all operations submitted before it have completed. It never calls `fsync` or `fdatasync`. A completed write is durable only because the descriptor has `O_SYNC` **[code]**.
+- One thread submits all reads and writes of a PDisk, in order. The PDisk thread itself waits as soon as more than 32 KiB are queued for that thread **[code]**. Whatever blocks the submit thread therefore stops the whole PDisk, including log writes.
 - At startup a zeroed format area, an unfinished format or a valid metadata sector makes the PDisk format itself. Any other unreadable format is an error **[code]**.
+- **A crash during formatting loses the metadata that distconf stored on the disk.** The position and the key of the metadata are in the first 96 KiB, and the first format record overwrites them. Until the metadata is written again, it exists only in memory. `WriteDiskFormat()` also ignores the result of `WriteMetadataSync()`, which is `false` if the metadata does not fit, and `PwriteSync()` does not report I/O errors to its caller. A format can therefore finish without the metadata **[code]**.
 - If the filesystem does not support `O_DIRECT`, `TRealBlockDevice::Initialize()` repeats `Setup()` forever **[code]**. `ydbd` used 100 % CPU on ramfs until it was killed **[exp]**.
 
 **What happens today when the filesystem fills up.** The libaio backend, the only one the factory creates, has no case for `ENOSPC`, and its default branch aborts the process **[code]**. In the experiment, `ydbd` with a 64 GiB sparse PDisk file on a 1 GiB filesystem aborted with `error# 28 No space left on device`. Both restart attempts failed the same way while the filesystem stayed full. The PDisk could not warn anyone: less than 1 GiB of its 64 GiB had been written, so its own accounting still showed plenty of free space **[exp]**.
@@ -144,6 +150,8 @@ The file mapping must therefore check file boundaries, not chunk boundaries (sec
 - `TChunkTracker` splits the disk into system areas, a log share and a user pool. Colours from GREEN to BLACK come from the free chunks in the user pool and in each owner's personal quota **[code]**.
 - On disks below 800 GiB the log shares the user pool by default. The user pool is then already resized at runtime: `RecomputeCommonStaticLog()` moves chunks between the pool and the static-group log **[code]**.
 - If the log has its own pool (`SeparateCommonLog`), that function does nothing. The static-group part is fixed at start and is 0 unless a static VDisk already exists **[code]**. A restart is also stricter than normal operation. With the default limits, a running PDisk could use 241 log chunks, but `Reset()` accepted at most 189 and otherwise ends in `ChunkQuotaError`. From 180 on, it needs a second attempt, which counts the chunks of all VDisks twice **[exp]**. This concerns block devices as well; see work item P0.7.
+- **A start can need one more log chunk.** If the recovered position is at the usable end of the last chunk, `InitCommonLogger()` switches to a new one. If it is in the last usable sector, the nonce-jump record that every start writes, except in read-only mode, needs the next chunk. The two never happen in the same start, because after a switch the log stands at the beginning of an empty chunk. At BLACK the chunk is refused, and the PDisk does not start **[code]**.
+- **The flush at the end of a log batch can need a chunk as well.** If `LogFlush()` does not get it, the process aborts **[code]**. A model of these functions reached both failures (Appendix B.13); see work item P0.9.
 - `EAllocationPurpose` separates User, System, Maintenance (compaction) and Recovery allocations **[code]**.
 - Nothing connects any of this to free space in a filesystem.
 
@@ -214,7 +222,7 @@ This is a single run on a release build. Work item P0.3 repeats it on the curren
           │ reads and writes              │ layout,          │ tasks and results
           │ by linear offset              │ attach, detach   ▼
           ▼                               │            TFileSetOps (one thread per PDisk)
- TRealBlockDevice                         │            create, reserve, fsync, delete, scan, statvfs
+ TRealBlockDevice                         │            create, reserve, fsync, open, delete, scan, statvfs
  (threads and queues as today)            │                  │
           │                               │                  ▼
           ▼                               │            TFilesystemSpaceBroker (one per process)
@@ -230,9 +238,9 @@ This is a single run on a release build. Work item P0.3 repeats it on the curren
 | `ydb/library/pdisk_io` | New `TAsyncIoContextFileSet` and `IFileSetControl`; new `IFilesystemOps` interface with a Linux implementation and a test double; directory support in `TIoContextFactoryOSS`; complete errno handling |
 | `IBlockDevice`, `TRealBlockDevice` | Give access to `IFileSetControl`. Any failed `Setup()` becomes an open error with a reason. Threads, queues and I/O path stay as they are |
 | `blobstorage_pdisk_data.h` | New format flag and a separate layout record |
-| `blobstorage_pdisk_tools.*`, `WriteDiskFormat`, `ReencryptDiskFormat` | Format, re-encryption, obliterate and info for a directory |
-| `TKeeper`, `TChunkTracker` | Separate free lists and counters for log and data; runtime pool limit; explicit records for log and metadata |
-| `TPDisk`, `TPDiskMon` | Waiting reservations, file deletion, startup reconciliation, shred, counters |
+| `blobstorage_pdisk_tools.*`, `WriteDiskFormat`, `ReencryptDiskFormat` | Format, re-encryption, obliterate and info for a directory; errors during formatting are returned |
+| `TKeeper`, `TChunkTracker` | Separate free lists and counters for log and data; runtime pool limit; explicit records for log and metadata; restart reserve of the log |
+| `TPDisk`, `TPDiskMon` | Waiting reservations, requests that wait for a file to be opened, file deletion, startup reconciliation, shred, counters |
 | New `TFileSetOps`, `TFilesystemSpaceBroker` | See sections 6 and 8 |
 | NodeWarden, `TPDiskConfig` | New settings; owns the broker |
 | VDisk | One fix: a refused reservation must not end in the error state (section 3.5) |
@@ -256,6 +264,7 @@ This is a single run on a release build. Work item P0.3 repeats it on the curren
 
 ```
 /var/lib/ydb/pdisk1/          mode 0700, owned by the user that runs ydbd (`ydb` in the shipped units)
+├── unformatted               distconf metadata                      only before and during formatting
 ├── system                    format record and SysLog               fixed
 ├── metadata                  distconf metadata                      fixed
 ├── log                       log pool                               fixed
@@ -265,7 +274,9 @@ This is a single run on a release build. Work item P0.3 repeats it on the curren
 ```
 
 - All fixed files are fully allocated and overwritten with zeros at format time.
-- `system` starts with the format record, so its offsets equal the linear offsets. It is also the file that carries the `flock`.
+- `system` starts with the format record, so its offsets equal the linear offsets.
+- **`unformatted`** is the whole disk of a prepared PDisk that has not been formatted yet: 96 KiB for the format area and 32 MiB for metadata, laid out like an unformatted device today. Formatting never changes this file and deletes it as its last step. A directory that has it holds no user data (section 11.4).
+- The lock is an exclusive `flock` on the directory itself. It does not depend on files that formatting creates or deletes, and it also works through another name of the directory **[exp]**.
 - The log is one file, not one file per log chunk. The pool never shrinks, so separate files would add nothing.
 - A flat `data` directory is enough: 1 TiB of 32 MiB chunks is 32,768 files.
 - `lost+found` is ignored, so the directory may be the root of its own ext4 filesystem.
@@ -307,7 +318,7 @@ struct TFileSetLayout {          // 112 bytes, little-endian like TDiskFormat
 #pragma pack(pop)
 ```
 
-- A FileSet flag without a valid layout record, or with an unknown version, is a format error. The PDisk does not start and never reformats because of it.
+- A FileSet flag without a valid layout record, or with an unknown version, is a format error. The PDisk does not start and never reformats because of it. The only exception is a format that was not finished, which the file `unformatted` shows (section 11.4).
 - The size of the static-group part of the log is not stored. It follows from `L` (section 7.1).
 
 Code that must carry the record **[code]**:
@@ -325,15 +336,17 @@ Code that must carry the record **[code]**:
 
 - **A request must stay inside one file:** inside `system`, `metadata` or `log` as a whole, or inside one data chunk. Crossing a chunk boundary inside one of the three fixed files is normal (section 3.3).
 - A request that leaves its file, or that addresses an index with no file assigned (section 6.1), is an internal error and is asserted.
-- Files are opened with the same flags as today, `O_DIRECT | O_SYNC`, plus `O_NOFOLLOW` and `O_CLOEXEC`. `O_DSYNC` gave no fewer device writes or flushes in the experiment **[exp]**.
+- For I/O, files are opened with the same flags as today, `O_DIRECT | O_SYNC`, plus `O_NOFOLLOW` and `O_CLOEXEC`. Section 5.8 explains why `O_SYNC` stays. New chunk files are created through a separate descriptor without `O_SYNC` (section 6.3).
+- A request of zero bytes, as `FlushAsync` submits it, is mapped to the file at offset 0. It passes through the device queue as today and stays an ordering barrier.
 - Chunk files never grow through I/O, so submitting a request does not wait for block allocation.
 - `DuplicateFd()` returns an invalid handle, because there is no single descriptor. DDisk then falls back to its slower path through PDisk events **[code]**.
 
-The context has two modes:
+The context has three modes:
 
 | Mode | Linear range | When |
 |---|---|---|
-| **Unformatted** | First 96 KiB → `system`; the following bytes → `metadata` | After opening. It is enough to read the format record and to read and write distconf metadata before formatting, which is addressed near the end of the device **[code]** |
+| **Opening** | First 96 KiB → `system` | After opening, to look for a complete format record. If `system` is missing or too short, the context starts in the next mode |
+| **Unformatted** | The whole range → `unformatted` | After `UseUnformatted()`, if there is no complete format record. It is enough to read the format area and to read and write distconf metadata before formatting, which is addressed near the end of the device **[code]** |
 | **Formatted** | The ranges of section 5.2 | After `SetLayout()` |
 
 ### 5.5 Control path
@@ -350,14 +363,19 @@ struct TFileSetGeometry {
 
 class IFileSetControl {
 public:
-    // Before formatting
-    virtual ui64 GetUnformattedSize() const = 0;                 // 96 KiB + size of `metadata`
-    virtual bool CreateFixedFiles(const TFileSetGeometry&) = 0;  // formatting only; blocks
-    // Unformatted -> formatted, once per opened context
+    // Before and during formatting. The int results are 0 or an errno; these calls block
+    virtual bool UseUnformatted() = 0;                           // false: there is no `unformatted`
+    virtual ui64 GetUnformattedSize() const = 0;                 // size of `unformatted`
+    virtual int CreateFixedFiles(const TFileSetGeometry&) = 0;
+    virtual int RemoveUnformatted() = 0;                         // after the final format record
+    // To the formatted mode, once per opened context
     virtual void SetLayout(const TFileSetGeometry&) = 0;
     // Data chunks
-    virtual void AttachChunk(ui32 chunkIdx) = 0;                 // the file exists and is durable
+    virtual void AttachChunk(ui32 chunkIdx, TFileHandle fd) = 0; // the file is durable; fd is open for I/O
     virtual void DetachChunk(ui32 chunkIdx, std::function<void()> onClosed) = 0;
+    virtual bool PinChunk(ui32 chunkIdx) = 0;                    // never blocks; false: open the file first
+    virtual void UnpinChunk(ui32 chunkIdx) = 0;
+    virtual int OpenChunk(ui32 chunkIdx) = 0;                    // may block, only on TFileSetOps; 0 or errno
     virtual TString GetErrorReason() const = 0;
 };
 ```
@@ -366,20 +384,32 @@ public:
 
 | Topic | Rule |
 |---|---|
-| **Layout** | `TPDisk` calls `SetLayout()` after it has read a complete format record, or inside `WriteDiskFormat()`. Formatting, re-encryption and normal work use separate `TPDisk` objects today **[code]**, so each has its own context, and the mode changes at most once per context |
+| **Layout** | `TPDisk` calls `SetLayout()` after it has read a complete format record, or inside `WriteDiskFormat()`. Formatting, re-encryption and normal work use separate `TPDisk` objects today **[code]**, so each has its own context, and `SetLayout()` is called at most once per context |
 | **Metadata size before formatting** | `HandleNextWriteMetadata()` calls `DetectFileParameters()` on the path directly **[code]**, which fails for a directory. For FileSet it asks `GetUnformattedSize()` |
 | **References** | `PreparePRead` and `PreparePWrite` compute the address and take a reference on the chunk. They make no filesystem call, because they run on the caller's thread, partly under `StateMutex`, and cannot return an error. `DestroyAsyncIoOperation()` releases the reference. It is called right after every completed request **[code]** |
-| **Opening a file** | In `Submit()`. It runs on the device's submit thread and can return an error |
-| **Closing before deletion** | `DetachChunk()` accepts no new references. When the last one is gone, it closes the descriptor and calls `onClosed`. Only then does `TFileSetOps` delete the file |
-| **Errors from `Submit()`** | `EMFILE`, `ENFILE`: close idle descriptors and retry for up to 1 s. Everything else, such as `ENOENT` or `EIO`: return an error. The device then enters its error state, as for any failed submit today **[code]**, with the file name in the reason |
+| **Opening a file** | Never in `Submit()`. `TPDisk` pins a chunk when it accepts a request for it, in `PreprocessRequest()`, where it already counts the operations of each chunk **[code]**. It releases the pin where that count goes down again. If the file is not open, the request waits outside the device queue until `TFileSetOps` has opened it (section 5.6) |
+| **Closing before deletion** | `DetachChunk()` accepts no new pins and references. When the last one is gone, it closes the descriptor and calls `onClosed`. Only then does `TFileSetOps` delete the file |
+| **Errors from `Submit()`** | It makes no filesystem call. A data chunk without an open descriptor is an internal error. After any error the device enters its error state, as for any failed submit today **[code]**, with the file name in the reason |
 | **Errors from `Setup()`** | Every failed check (lock, filesystem type, mount options, permissions, missing files) is returned as `FileOpenError` or `FileLockError`. `Initialize()` aborts the process on most other codes today **[code]**; P0.1 changes that too. `GetErrorReason()` supplies the text, because `TPDisk::Initialize()` knows only errno today **[code]** |
 
-When the device has failed or is stopping, requests are destroyed only together with the device **[code]**. A detach may then never finish. `TFileSetOps` must therefore stop cleanly with deletions pending. The files stay, and the next start handles them (section 6.6).
+When the device has failed or is stopping, requests are destroyed only together with the device **[code]**. A detach may then never finish. `TFileSetOps` must therefore stop cleanly with deletions pending. The files stay, and the next start handles them (section 6.6). Requests that still wait for a file are answered like other queued requests of a stopping PDisk.
 
-### 5.6 Descriptor cache
+### 5.6 Open files
 
-- Fixed files stay open. Data files are opened on demand and kept in an LRU cache, 1,024 per PDisk by default. The shipped systemd units allow 65,536 descriptors **[code]**.
-- A descriptor is closed only when no request holds a reference. It must be closed before deletion counts as done: an unlinked file keeps its space while it is open **[exp]**.
+- The fixed files stay open. So do the data files, up to 4,096 per PDisk by default. That covers 128 GiB of 32 MiB chunks, more than the target deployment has on one filesystem. All FileSets of a process together use at most a quarter of its descriptor limit, which is 65,536 in the shipped systemd units **[code]**.
+- **A READY chunk is already open.** `TFileSetOps` opens the descriptor for I/O after the new file is durable and before the chunk becomes READY. At startup, the check of the chunk files (section 6.6) leaves them open. As long as there are fewer files than the limit, no request ever waits for an `open`.
+- Above the limit, the files that have been idle for the longest time are closed. A file with a pin or a reference is never closed.
+- A descriptor must be closed before deletion counts as done: an unlinked file keeps its space while it is open **[exp]**.
+
+**A request for a file that is closed:**
+
+1. `PinChunk()` reports it without a filesystem call. The PDisk thread puts the request into a waiting list of this chunk.
+2. `TFileSetOps` opens the file.
+3. The PDisk thread queues the waiting requests of this chunk in their order of arrival.
+
+Log writes and requests for other chunks go on meanwhile. The request must wait *before* the device queue, not inside it: a flush completes only after all operations that entered the queue before it **[code]**, so one closed file inside the queue would hold back every later log write. The barrier keeps its meaning, because it never covered requests that were not queued yet.
+
+**`EMFILE` and `ENFILE`:** `TFileSetOps` closes idle files and tries again every 100 ms, between its other tasks, for up to 5 s. Only the requests for this file wait. After that, and at once after any other error such as `ENOENT` or `EIO`, the PDisk enters its error state with the file name in the reason.
 
 ### 5.7 Fixed footprint per PDisk
 
@@ -387,8 +417,29 @@ When the device has failed or is stopping, requests are destroyed only together 
 |---|---|---|
 | `system` | 4.2 MiB | Logical capacity (256 GiB here) |
 | `metadata` | 32 MiB | Setting |
-| `log` | 512 MiB | Number of VDisk slots, section 7 |
-| **Total** | **548 MiB** | |
+| `log` | 544 MiB | Number of VDisk slots, section 7 |
+| **Total** | **580 MiB** | |
+
+### 5.8 Synchronous writes
+
+**What makes a write durable.** Only the sync flag of the descriptor. `O_DIRECT` bypasses the page cache but makes nothing durable, and neither does `FlushAsync` (section 3.2).
+
+| | `O_SYNC` | `O_DSYNC` |
+|---|---|---|
+| Durable when a write completes **[kernel]** | The data and all metadata of the file | The data and the metadata needed to read it back |
+| Used in v1 | For every write: user chunks, `log`, `metadata`, `system`, formatting, shred | Nowhere |
+| Candidate after L7 and L14 | | User chunks, `log` and, once the disk is formatted, `metadata`. These files are already allocated and do not change their size |
+
+**Why `O_SYNC` stays the default.** The only comparison so far counted device writes and flushes on loop devices and found no difference (Appendix B.3). It says nothing about latency. Those loop devices also have no FUA (forced unit access, a single write that bypasses the volatile cache of the device) **[exp]**. With FUA, Linux can complete an `O_DSYNC` overwrite as one FUA write; with `O_SYNC` it writes and then flushes the cache **[kernel]**. What this means on the target devices is **[unmeasured]** (Q12).
+
+**What keeps `O_SYNC` in any case:** the format record, the metadata and the SysLog that formatting writes, and the two passes of shred. Appendix B.12 shows how a weaker sync can leave one pass unwritten. New chunk files, the zero fill of the fixed files and the directories are made durable by explicit `fsync` calls (sections 6.3 and 11.4).
+
+**Log batches.** `ProcessLogWriteQueue()` already collects waiting log records and ends each batch with one flush action **[code]**. v1 keeps this path and only puts the file mapping underneath.
+
+Two larger changes are **later** work; nothing in the current code makes them necessary for v1:
+
+- **Group commit:** writing without a sync flag and calling `fdatasync` once per batch. A batch that fits into one buffer, 128 KiB on NVMe and 256 KiB on SSD, is a single write already **[code]** and costs one flush on blocks that were written before **[exp]**. Only larger batches could save flushes. The change also needs a record of all dirty files, an order for data and log acknowledgements, and a defined reaction to a failed `fdatasync`.
+- **An io_uring backend.** `TAsyncIoContextLiburing` exists, but nothing creates it **[code]**. Registered files would be a separate change in `ydb/library/pdisk_io`.
 
 ## 6. Chunk file lifecycle
 
@@ -438,24 +489,30 @@ Two existing mechanisms enforce these limits on the pool **[code]**:
 
 **Why the numbers are fixed.** Without floors, the thresholds are mostly percentages of the pool. When other software fills the filesystem, the pool shrinks, and the thresholds shrink with it. With 366 chunks shrinking to 32 (10 in use, 22 READY), today's limits let user writes take 16 of the 22 files. Recovery and the remaining user writes took the rest, and nothing was left for compaction. With the floors, user writes stopped with 13 files left, and compaction still got its share after everybody else had taken theirs **[exp]**.
 
-### 6.3 Creating a chunk file
+### 6.3 Creating chunk files
 
-`TFileSetOps` works in batches, off the PDisk thread and without `StateMutex`:
+`TFileSetOps` creates the files that are missing in batches of at most 8, off the PDisk thread and without `StateMutex`:
 
-1. Ask the broker for one chunk of space.
-2. Create the file with `O_CREAT | O_EXCL`.
-3. `fallocate` the full chunk.
-4. `fsync` the file.
-5. `fsync` the `data` directory, once per batch.
-6. Check that the size and the allocated blocks cover a full chunk. Report the chunk READY.
+1. Ask the broker for the space of the batch.
+2. Create each file with `O_CREAT | O_EXCL` and `fallocate` the full chunk. Do this for all files of the batch before the first sync.
+3. `fsync` each file.
+4. `fsync` the `data` directory, once.
+5. For each file, check that the size and the allocated blocks cover a full chunk, open the descriptor for I/O, and report the chunk READY.
 
-If step 3 fails, the file must be deleted: a failed `fallocate` on ext4 left 20 MiB allocated, while XFS left nothing **[exp]**.
+- **A chunk becomes READY only if its own `fsync` and the `fsync` of the directory after it have both returned 0.**
+- **One failed file does not stop the batch.** It is deleted, and the others go on. Deleting it matters: a failed `fallocate` on ext4 left 20 MiB allocated, while XFS left nothing **[exp]**. If the directory sync fails, no chunk of the batch becomes READY.
+- **The order saves flushes.** With all files created before the first `fsync`, 8 files needed 9 flushes instead of 16 on both filesystems **[exp]**. The descriptor of steps 2 and 3 must not have `O_SYNC`. With it, every `fallocate` synced on its own, and the batch saved nothing (Appendix B.15).
+- **The syncs of step 3 may overlap.** This saved more flushes: 8 files needed 3.4 on ext4 and 5.7 on XFS **[exp]**. The default is still one sync at a time, because the effect on creation time and on log writes is **[unmeasured]** (Q14).
+
+**Sync errors must not get lost.** `IFilesystemOps` returns the `errno` of every call. Any result of a file or directory sync other than 0 is a failure, including `EROFS`, `EINVAL`, `EIO`, `ENOSPC` and `EDQUOT`; section 12.2 gives the reactions. FileSet code must not use `Flush()`, `FlushData()` or `FlushCache()` of `TFile` and `TFileHandle`: the first two report `EROFS` and `EINVAL` as success, the third `EROFS` **[code]**.
+
+**No zero fill.** A 4 KiB write into space that was allocated but never written needs 2 flushes instead of 1, and on ext4 it writes 16 KiB instead of 4 KiB (Appendix B.3) **[exp]**. Filling the file with zeros before step 3 would avoid that, but every new chunk would be written twice. The effect on real devices is **[unmeasured]**, so v1 only allocates. The setting `chunk_prepare` lets L8 compare three strategies: `fallocate` only, zero fill before the chunk becomes READY, and zero fill of READY chunks while the PDisk is idle (Q13).
 
 ### 6.4 Reserving chunks
 
 **Admission.** `ChunkReserve` runs on the PDisk thread under `StateMutex`:
 
-1. Apply today's three checks: free chunks, colour, and headroom for the purpose. They count *available* chunks (section 7.4), which include space without a file yet. If a check fails, answer `OUT_OF_SPACE`.
+1. Run the **admission check**, today's three checks of `AllocateChunkForOwner()`: free chunks, the colour after the allocation against `RefuseAtColor`, and headroom for the purpose. Colour and headroom include the personal quota of the owner and the static reserve of the others **[code]**. The checks count *available* chunks (section 7.4), which include space without a file yet. If one fails, answer `OUT_OF_SPACE`.
 2. Charge the chunks to the owner at once, as for a normal allocation. Only the chunk numbers are still missing.
 3. If enough READY files remain after the grant (section 6.2), and no request of the same or a better class is waiting, answer immediately.
 4. Otherwise the request waits, and files are created with priority.
@@ -469,7 +526,7 @@ Because waiting requests are already charged, colours, `TEvCheckSpace` and headr
 | Event | Answer |
 |---|---|
 | Enough READY files | `OK` with the chunk numbers |
-| The pool shrinks, and the request does not fit into the new pool behind the ones ahead of it (section 8.2, step 1) | `OUT_OF_SPACE` |
+| The pool shrinks, and the request no longer passes the admission check behind the ones ahead of it (section 8.2) | `OUT_OF_SPACE` |
 | It has waited 5 s (default) | `OUT_OF_SPACE` |
 | The owner was re-initialized with a newer round, or removed | `INVALID_ROUND` or `INVALID_OWNER`, before `ReleaseUncommittedChunks()` runs |
 | The PDisk stops or fails | As for other queued requests today: `CORRUPTED` if the request asks for it (`ReplyOnStop`), otherwise no answer **[code]** |
@@ -492,7 +549,7 @@ A simulation of these rules with random loads showed no double promise, no grant
 
 ### 6.6 Startup reconciliation
 
-The log is the only authority for **who owns a chunk**. The directory is the only authority for **which files exist**. After log replay, `TFileSetOps` checks the files, and the two are compared before any allocation:
+Whether a directory is formatted at all is decided earlier (section 11.4). After that, the log is the only authority for **who owns a chunk**. The directory is the only authority for **which files exist**. After log replay, `TFileSetOps` checks the files, and the two are compared before any allocation:
 
 | Chunk or file after replay | File | Action |
 |---|---|---|
@@ -517,7 +574,7 @@ In builds with `ENABLE_PDISK_SHRED`, freed chunks are marked dirty. They are not
 
 - **READY and free log chunks** are overwritten in place by the existing code. `GetUnshreddedFreeChunk()` must scan both lists, and a log chunk returns to the log list.
 - **Files that are going to be deleted** are the one difference. After `unlink`, the PDisk can no longer reach the old blocks, so it could never shred them. A dirty file therefore goes through the state WIPING first:
-    1. `TFileSetOps` overwrites the whole file with the two passes of today's shred, 0x55 and then 0xaa. It uses `O_DIRECT | O_SYNC`, as today's shred writes do **[code]**, so a completed write is on disk.
+    1. `TFileSetOps` overwrites the whole file with the two passes of today's shred, 0x55 and then 0xaa. It uses `O_DIRECT | O_SYNC`, as today's shred writes do **[code]**, so a completed write is on disk. This does not depend on the setting `sync_mode` (section 11.2).
     2. When both passes are complete, the chunk is marked clean.
     3. Only then is the file deleted.
 - **Buffered writes are not allowed in WIPING.** In a test on ext4 and XFS, nothing of two buffered passes reached the disk when the file was deleted right after them. With one `fsync` before `unlink`, only one of the two passes did **[exp]**.
@@ -537,26 +594,46 @@ In builds with `ENABLE_PDISK_SHRED`, freed chunks are marked dirty. They are not
 
 - The pool is one fixed range with its own free list. Log chunks are never taken from user data and never returned to the filesystem.
 - `SeparateCommonLog` is always on for this format. `InitializeKeeperLogParams` takes the size from the layout record.
-- A part of `b = max(2, ⌊L / 8⌋)` chunks is **always** set aside as the existing bonus for static-group VDisks, even if no static VDisk is present. Today the bonus is fixed at start, so a static VDisk that arrives later would get none until the next restart **[code]**. Lending the chunks and taking them back at runtime would save two chunks and add a new failure case.
+- A part of `b = max(3, ⌊L / 8⌋)` chunks is **always** set aside as the existing bonus for static-group VDisks, even if no static VDisk is present. The rest, `L − b`, is the common part. Today the bonus is fixed at start, so a static VDisk that arrives later would get none until the next restart **[code]**. Lending the chunks and taking them back at runtime would save a few chunks and add a new failure case.
+- Three chunks are the smallest useful static part. With two, taking the first one already makes the static part RED, so an ordinary log write of a static VDisk would never get a chunk from it (Appendix B.13) **[exp]**.
 
 **Sizing.** Three existing rules interact **[code]**:
 
-- VDisks are asked to cut the log when more than `max(4, VDisks × 5/4)` chunks are used.
+- VDisks are asked to cut the log when more than `max(4, ⌈VDisks × 5/4⌉)` chunks are used.
 - The log colour thresholds are percentages: CYAN at 45 % free, YELLOW at 35 %, RED at 15 %, each at least one chunk apart.
 - An ordinary log write that would bring the pool to RED is refused.
 
 An 8-chunk pool would turn YELLOW at 3 used chunks, below the point where cutting even starts. The pool must be large enough to stay GREEN at the cut threshold plus one:
 
-| VDisks per PDisk | Log pool, chunks | At 32 MiB |
-|---|---|---|
-| 1 to 3 | 16 | 512 MiB |
-| 4 | 17 | 544 MiB |
-| 8 | 23 | 736 MiB |
-| 16 | 44 | 1.4 GiB |
+| VDisks per PDisk | Log pool, chunks | Common + static part | At 32 MiB |
+|---|---|---|---|
+| 1 to 3 | 17 | 14 + 3 | 544 MiB |
+| 4 | 18 | 15 + 3 | 576 MiB |
+| 8 | 24 | 21 + 3 | 768 MiB |
+| 16 | 44 | 39 + 5 | 1.4 GiB |
 
 This is a lower bound from arithmetic. It does not cover bursts: until a fresh segment is compacted, its data must stay in the log, and a VDisk's fresh buffer is 64 MiB by default. P0.3 has to confirm the numbers under load.
 
 **Later:** separate colour thresholds for small dedicated pools could roughly halve the size.
+
+**Highest occupancy and restart.** GREEN at the cut threshold is not enough. The PDisk must also start again when the log is as full as it can get. Four rules guarantee this:
+
+1. **Log writes never take the last chunks.** The colour rules refuse every allocation that would make the common part or the static part BLACK **[code]**. The chunks that can never be taken in this way are the **restart reserve**. The table shows how many chunks log writes can use at most, flushes included **[model]**:
+
+    | Log pool | Ordinary writes of dynamic VDisks | Ordinary writes of static VDisks | All log writes | Restart reserve |
+    |---|---|---|---|---|
+    | 17 | 12 | 14 | **14** | 3 |
+    | 18 | 13 | 15 | **15** | 3 |
+    | 24 | 18 | 20 | **20** | 4 |
+    | 44 | 34 | 39 | **39** | 5 |
+
+    The last writes are those that may be written in RED: records that delete chunks or move the retention point. Every pool of 8 to 64 chunks has a reserve of at least 2 **[exp]**. `log_pool_chunks` cannot be set below 8.
+
+2. **A start may take chunks from the reserve.** `InitCommonLogger()` and `LogNonceJump()` first ask in the normal way and take a reserve chunk only if that is refused. One start needs at most one chunk, and this covers both steps: if the start switches to a new chunk, the nonce-jump record fits into it; if it does not switch, only the record can need a chunk (section 3.4). I checked this for every possible position in a 32 MiB chunk (Appendix B.13).
+3. **Reserve chunks are counted separately and do not change the colours.** Otherwise the first one would make the log BLACK. Every log record would then be refused, also those that let the log be cut, and the PDisk could never recover. When log chunks are freed, the reserve is refilled first, then the static part, then the common part.
+4. **Log writes keep a margin at the end of the last chunk.** If the pool cannot give another chunk in the normal way, a record is refused with `OUT_OF_SPACE` when it would leave less than one eighth of the current chunk free, 4 MiB or 1,024 sectors. Only the flush of a batch and restarts may use the margin. The flush then always finds its chunk or its sector, so `LogFlush()` no longer aborts. A restart uses one sector.
+
+Together: from the highest occupancy, about 1,000 restarts in a row fit into the current chunk. Only the next one takes a reserve chunk, and that gives room for at least 1,000 more. Even if the VDisks fill the log again after every restart and never cut it, a pool of 17 chunks survived 4,113 restarts in a row **[model]**. The shipped systemd units restart `ydbd` after one second, any number of times **[code]**, so a crash loop is a realistic case. After such a start the log is RED as before, and VDisks can write the records that let it be cut. If the reserve is used up as well, the PDisk does not start and names the log pool as the reason.
 
 ### 7.2 Quota records
 
@@ -565,13 +642,15 @@ This is a lower bound from arithmetic. It does not cover bursts: until a fresh s
 | Record in `GlobalQuota` | Size | Charged at start |
 |---|---|---|
 | `OwnerSystemLog` | S | |
-| `OwnerSystem` (common log) | L − b | Used log chunks, up to this size |
-| `OwnerCommonStaticLog` | b | The other used log chunks |
+| `OwnerSystem` (common log) | L − b | Used log chunks, as many as normal operation can take from this part |
+| `OwnerCommonStaticLog` | b | The next used log chunks, with the same kind of limit |
+| Restart reserve of the log | A counter, no record: the chunks of both parts that normal operation cannot take | The rest of the used log chunks |
 | `OwnerMetadata` (no record today) | M | |
 | `OwnerSystemReserve` | 0. The size, today a constant of 5, becomes a parameter. This record is not the system reserve of section 6.2 | |
 | `OwnerBeginUser` (user pool) | P | Chunks in use, per owner |
 
-- **Any log use from 0 to L must be accepted at start, in one attempt.** Today all used log chunks are charged to the common part alone, with a limit, and the second attempt counts user chunks twice (section 3.4).
+- **`Reset()` must accept any log use from 0 to L, in one attempt.** Today all used log chunks are charged to the common part alone, with a limit, and the second attempt counts user chunks twice (section 3.4). Accepting the count is only the first half of a start; the second half is the log chunk that `InitCommonLogger()` may need (section 7.1).
+- **Used log chunks are charged in the order and up to the limits of normal operation.** The colours after a restart are then the same as before it, and log writes cannot get further than before.
 - **Why `OwnerSystemReserve` is 0.** Metadata has its own record, and the emergency reserve is inside the pool. A record of 5 chunks would stop a restart on a full filesystem: `Reset()` failed as soon as fewer than 4 READY files were left **[exp]**.
 
 ### 7.3 Startup order
@@ -582,9 +661,10 @@ This is a lower bound from arithmetic. It does not cover bursts: until a fresh s
 4. Reconcile (section 6.6).
 5. Register with the broker with the current use. The first `statvfs` gives `P`.
 6. `Keeper.Reset()` with the records above.
-7. Answer requests and reports. Fill the READY pool.
+7. `InitCommonLogger()` and `LogNonceJump()`, if necessary with a chunk of the restart reserve.
+8. Answer requests and reports. Fill the READY pool.
 
-Nobody can see the logical capacity as free space, because nothing is answered before step 7.
+Nobody can see the logical capacity as free space, because nothing is answered before step 8.
 
 ### 7.4 Free-chunk counters
 
@@ -618,8 +698,9 @@ One `TFilesystemSpaceBroker` per `ydbd` process, created by NodeWarden. PDisks a
 - `ready_i`, `creating_i`: READY files, and files being created
 - `absent_i`: ABSENT indexes
 - `fixed_i`: size of the three fixed files in bytes
+- `C_i`: chunk size in bytes. It may differ between the PDisks
 
-`C` is the chunk size. Divisions round down. `sub()` never goes below zero, so the formula can be translated to unsigned types as it stands:
+The filesystem has two budgets, one in bytes and one in files. Divisions round down. `sub()` never goes below zero, so the formula can be translated to unsigned types as it stands:
 
 ```
 sub(a, b) = a > b ? a − b : 0
@@ -628,26 +709,30 @@ bytes_i   = f_bavail × f_frsize, for the directory of PDisk i
 files_i   = f_favail, for the directory of PDisk i
 bytes_fs  = largest bytes_i, including the mount point
 files_fs  = largest files_i, including the mount point
-pending_i = files that PDisk i has been allowed to create and that this sample may not show yet
+pending_i = files that PDisk i has been allowed to create
+            and whose fallocate had not returned when the sample was taken
 
-A         = sub( min( sub(bytes_fs, reserve) / C,
-                      sub(files_fs, 1024) ),
-                 sum of pending_i )
+A_bytes   = sub( bytes_fs, reserve + sum of (pending_i × C_i) )
+A_files   = sub( files_fs, 1024 + sum of pending_i )
 
 cap_i     = min( absent_i,
-                 sub( sub(physical_limit_i, fixed_i) / C, used_i + ready_i + creating_i ),
-                 sub( min(bytes_i / C, files_i), pending_i ) )
+                 sub( sub(physical_limit_i, fixed_i) / C_i, used_i + ready_i + creating_i ),
+                 sub( min(bytes_i / C_i, files_i), pending_i ) )            in chunks
 
-growth_i  = share of A by weight, but at most cap_i;
-            what a capped PDisk leaves is divided among the others in the same way
+b_i       = share of A_bytes by weight, but at most cap_i × C_i
+f_i       = share of A_files by weight, but at most cap_i
+            in both, what a capped PDisk leaves is divided among the others in the same way
+
+growth_i  = min( b_i / C_i, f_i )                                          in chunks
 raw_i     = used_i + ready_i + creating_i + growth_i
 ```
 
+- **Chunk sizes may differ.** Each PDisk converts its own share of the bytes with its own chunk size and rounds down. The sum of all promises therefore stays within both budgets, and a PDisk loses less than one chunk to rounding. The alternative, one chunk size per filesystem and an open error for a mismatch, was rejected: a PDisk with intact data would then not start after its directory was moved, or after a neighbour was formatted with another size.
 - **`f_bavail`, not `f_bfree`.** ext4 reserves 5 % of the blocks for root by default. `ydbd` cannot use them, and only `f_bavail` leaves them out **[kernel]**.
 - **Directory quotas.** On XFS, `statvfs` on a directory with a project quota shows the quota or the free space of the filesystem, whichever is smaller **[exp]**. Such a quota limits only its own PDisk, through `cap_i`. The other PDisks receive what it cannot use.
 - **Inodes** are treated in the same way, including inode quotas **[exp]**. 1,024 inodes stay free for other software. If a filesystem reports no inode limit (`f_files = 0`), the inode terms are left out.
 - **`physical_limit`** is in bytes and includes the fixed files. If it is not set, its term is left out. If it is below the current use, growth is 0, and nothing is deleted.
-- **Files being created** count in the PDisk's own pool. The pool does not shrink for a moment while files are created, and the same bytes are not promised to somebody else.
+- **Files being created** count in the PDisk's own pool. The pool does not shrink for a moment while a batch is created, and the same bytes are not promised to somebody else. `TFileSetOps` reports each file to the broker as soon as its `fallocate` has returned, because from then on every new sample shows its space **[exp]**. Counting it as pending for longer would count it twice and move the pools for no reason **[model]**.
 - **If `statvfs` fails.** If it fails on the mount point, for example for lack of permission or because a container sees only part of the filesystem, `bytes_fs` and `files_fs` are the largest values of the PDisk directories that can be read. This can only underestimate the free space, because no directory shows more than its filesystem has. If it fails on a PDisk directory, that directory is left out, and its PDisk gets no growth.
 - **The filesystem reserve** is left for other software. Default: 5 % of the filesystem, at least 512 MiB. If PDisks disagree, the largest value wins.
 - **If a file cannot be created although `statvfs` shows space**, growth is 0 for 10 s, and then one file is tried. The pause doubles after each failure, up to 5 minutes. A user quota has this effect: `fallocate` fails, but `statvfs` does not show the limit **[kernel]**.
@@ -661,18 +746,26 @@ The user pool `P` follows `raw_i` with damping. A step is 2 % of the pool, at le
 - **Down: immediately.** `P` is rounded down to a whole step, but never below `used + ready + creating`.
 - **Up: only if the gain is at least two steps**, again rounded down.
 
-Without damping, `TotalSize` would change with almost every report and cause a BSC transaction each time (section 3.6). Rounding alone is not enough, because a neighbour could move the value back and forth across a boundary. With the rules above, a neighbour that took and returned one chunk every second for 10 minutes caused one change **[model]**.
+Without damping, `TotalSize` would change with almost every report and cause a BSC transaction each time (section 3.6). Rounding alone is not enough, because a neighbour could move the value back and forth across a boundary. With the rules above, a neighbour that took and returned one chunk every second for 10 minutes caused no change after the first second **[model]**.
 
-**Resizing.** The PDisk thread changes the pool in `TPDisk::Update()`, just before `UpdateCompactionArbiter()`:
+**Resizing.** The PDisk thread changes the pool in `TPDisk::Update()`, under `StateMutex`, just before `UpdateCompactionArbiter()`:
 
-1. Check the waiting reservations against the **new** `P`, before any limit changes. In the order of section 6.4, a request fits if `P − used − chunks of the requests ahead of it − its own chunks` is at least its number in the table of section 6.2. If it does not fit, refuse it and return its charge. The tracker cannot decide this: it still has the old limit, and the waiting chunks are already charged in it.
-2. Set the record `OwnerBeginUser` in `GlobalQuota` to `P`. `SetTotal()` must not be called there, because it would redistribute the system records.
-3. Set the limit of `SharedQuota`. This recalculates the colour boundaries.
-4. `OwnerQuota->SetTotal(P)` for the personal quotas.
-5. `RecomputeStaticReserve()`.
-6. Recalculate `ColorBorderOccupancy`. Today this happens only at start and when the border changes **[code]**.
+1. **If the pool shrinks, release the charges** of all waiting reservations.
+2. **Change the limits:**
+    1. Set the record `OwnerBeginUser` in `GlobalQuota` to `P`. `SetTotal()` must not be called there, because it would redistribute the system records.
+    2. Set the limit of `SharedQuota`. This recalculates the colour boundaries.
+    3. `OwnerQuota->SetTotal(P)` for the personal quotas.
+    4. `RecomputeStaticReserve()`.
+    5. Recalculate `ColorBorderOccupancy`. Today this happens only at start and when the border changes **[code]**.
+3. **If the pool has shrunk, admit the waiting reservations again,** in the order of section 6.4. Each one runs through the admission check with the new limits. If it passes, it is charged again and keeps its place and its deadline. If not, it is answered with `OUT_OF_SPACE`; it has no charge left.
 
-After step 1, everything that stays charged fits into the new pool, so the free count cannot become negative. Steps 2 to 5 are what `RecomputeCommonStaticLog()` does today **[code]**. The compaction arbiter runs next in the same cycle and sees the new values. Shrinking the tracker from 366 to 116 chunks and growing it again restored every value **[exp]**. Colours, headroom, owner quotas, static-group reserve and reports then follow without further changes.
+- **The same function decides both times.** Step 3 checks free chunks, `RefuseAtColor`, personal quota, static reserve and headroom exactly as for a new request, and the requests ahead are charged first. After a shrink, no request goes on waiting that would be refused if it arrived now behind the same requests.
+- **The table of section 6.2 is not enough for this check.** Example: a pool shrinks from 768 to 510 chunks with 491 in use, and one ordinary user write for one chunk is waiting. It would leave 18 chunks, more than the 13 of the table. But PRE_ORANGE starts at 25 free chunks in this pool, so the write is refused **[exp]**. Personal quota and static reserve can refuse a request in the same way (Appendix B.14).
+- **A growing pool needs no check.** Every waiting request keeps its charge. Checking again could refuse a user write only because a compaction arrived after it and is now counted first **[exp]**.
+- **The free count cannot become negative.** After step 1 only chunks in use are charged, and `P` is never below them.
+- Completion threads read the quota records without the mutex. During the change they can see more free space than there is, as they could just before, but never less.
+
+Step 2 is what `RecomputeCommonStaticLog()` does today, plus the last item **[code]**. The compaction arbiter runs next in the same cycle and sees the new values. Shrinking the tracker from 366 to 116 chunks and growing it again restored every value, and after 194,000 random changes with waiting requests the tracker was always in the same state as a new one with the same limit and charges **[exp]**. Colours, headroom, owner quotas, static-group reserve and reports then follow without further changes.
 
 ### 8.3 Reported sizes
 
@@ -696,7 +789,7 @@ Both sizes have to change together. A PDisk with 1 TiB of logical capacity and 3
 | Space returns | `statvfs` shows it, the pool grows, READY is refilled, colours recover without a restart |
 | The PDisk reaches its configured limit, a directory quota or its logical capacity | Same colours; the reason names the limit |
 | Inodes run out | Same as a full filesystem; reason "inodes" |
-| The log pool is under pressure | VDisks are asked to cut the log, as today; independent of the filesystem |
+| The log pool is under pressure | VDisks are asked to cut the log, as today; independent of the filesystem. At the highest occupancy, log writes are refused, the process does not abort, and a restart still works (section 7.1) |
 
 ### 8.5 Known limits
 
@@ -754,14 +847,14 @@ soft quota = 0.9 × hard quota
 
 ### 10.3 Examples
 
-32 MiB chunks, 16 log chunks, one static and one database VDisk per PDisk, O = 2.5. "Other" is space used by other software. Quotas are rounded down.
+32 MiB chunks, 17 log chunks, one static and one database VDisk per PDisk, O = 2.5. "Other" is space used by other software. Quotas are rounded down.
 
 | Configuration | Filesystem per node | Other | Pool per PDisk | Usable per PDisk | Hard quota |
 |---|---|---|---|---|---|
 | `mirror-3-dc`, 3 nodes × 3 PDisks | 40 GiB | 2 GiB | 11.4 GiB | 9.8 GiB | 11.7 GiB; with R = 6: 5.8 GiB |
-| `mirror-3-dc`, 3 nodes × 3 PDisks | 20 GiB | 1 GiB | 5.4 GiB | 4.2 GiB | 5.0 GiB; with R = 6: 2.5 GiB |
+| `mirror-3-dc`, 3 nodes × 3 PDisks | 20 GiB | 1 GiB | 5.4 GiB | 4.2 GiB | 4.9 GiB; with R = 6: 2.4 GiB |
 | `block-4-2`, 8 nodes × 1 PDisk | 20 GiB | 1 GiB | 17.4 GiB | 15.3 GiB | 32.6 GiB |
-| `none`, 1 node × 1 PDisk | 10 GiB | 1 GiB | 7.9 GiB | 6.6 GiB | 2.6 GiB |
+| `none`, 1 node × 1 PDisk | 10 GiB | 1 GiB | 7.9 GiB | 6.5 GiB | 2.6 GiB |
 
 The examples assume XFS, or ext4 without blocks reserved for root. With the ext4 default of 5 %, that space is lost in addition to the filesystem reserve. On a filesystem used only for data, `mkfs.ext4 -m 0` or `tune2fs -m 0` avoids this; otherwise `filesystem_reserve` can be lowered.
 
@@ -796,15 +889,18 @@ New message `TFileSetConfig` in `TPDiskConfig`, field 2014 (2013 is the highest 
 | Setting | Default | Takes effect |
 |---|---|---|
 | `logical_size` | Filesystem size at format time | Format only |
-| `log_pool_chunks` | From `expected_slot_count`, section 7.1 | Format only |
-| `metadata_size` | 32 MiB, rounded up to whole chunks | Format only |
+| `log_pool_chunks` | From `expected_slot_count`, section 7.1; at least 8 | Format only |
+| `metadata_size` | 32 MiB, rounded up to whole chunks. One metadata record may use at most half of it | Format only |
 | `physical_limit`, bytes, including the fixed files | None | PDisk restart |
 | `filesystem_reserve` | 5 %, at least 512 MiB | PDisk restart |
 | `space_weight` | 1 | PDisk restart |
-| `ready_chunks_min`, `ready_chunks_max`, reservation wait time, descriptor limit | Sections 5.6 and 6.2. The minimum cannot be set below 12 | Immediately, through `PDiskControls` in the immediate control board |
+| `ready_chunks_min`, `ready_chunks_max`, reservation wait time, limit of open files | Sections 5.6 and 6.2. The minimum cannot be set below 12 | Immediately, through `PDiskControls` in the immediate control board |
+| `create_batch_max`, `create_parallel_syncs` | 8 files, 1 sync at a time (section 6.3) | Immediately, as above |
+| `sync_mode` | `O_SYNC`. `O_DSYNC` applies only to user chunks, `log` and formatted `metadata` (section 5.8) | Tests only, until L7 and L14 have passed |
+| `chunk_prepare` | `fallocate` only. Alternatives: zero fill before READY, zero fill when idle (section 6.3) | Tests only, until L8 has been evaluated |
 | `allow_unsupported_filesystem` | false | Tests only |
 
-- Existing `PhysicalChunkSize` defaults to 32 MiB for this format. Smaller chunks need more study (open question Q2).
+- Existing `PhysicalChunkSize` defaults to 32 MiB for this format. PDisks on one filesystem may use different sizes, because the broker shares bytes (section 8.1). Smaller chunks need more study (open question Q2).
 - `expected_slot_count` is mandatory. `expected_slot_size` and `max_slots` are rejected for a directory in v1: they derive the slot count from the drive size **[code]**, and a directory has no fixed size.
 - `type` is taken from the configuration only, never guessed from the path.
 - `PlainDataChunks` is not supported in v1. Such chunks have no sector hashes, so a damaged or swapped file could go unnoticed.
@@ -831,7 +927,7 @@ New message `TFileSetConfig` in `TPDiskConfig`, field 2014 (2013 is the highest 
 | Step | Behaviour |
 |---|---|
 | **Prepare** | `ydbd admin blobstorage disk obliterate <directory>`, as for devices today, run by the user that runs `ydbd`; details below |
-| **Missing mount** | An empty directory has no `system` file. The PDisk reports an open error and never formats. This is why preparation is explicit |
+| **Missing mount** | An empty directory has neither `system` nor `unformatted`. The PDisk reports an open error and never formats. This is why preparation is explicit |
 | **First start** | Checks the filesystem and formats the directory; details below |
 | **Start** | Section 7.3 |
 | **Filesystem enlarged** | Picked up within seconds, up to the logical capacity |
@@ -839,29 +935,61 @@ New message `TFileSetConfig` in `TPDiskConfig`, field 2014 (2013 is the highest 
 | **Read-only mode** | No file is created, deleted or reallocated |
 | **Retire** | Move VDisks away, stop the PDisk, delete the directory |
 
+**State of a directory.** Every start decides it before it changes anything:
+
+| `unformatted` | Format record in `system` | State |
+|---|---|---|
+| Exists | Missing, unfinished or unreadable | **Unformatted.** The metadata is in `unformatted`. If the feature flag allows it, the PDisk formats the directory from the beginning |
+| Exists | Complete | **Formatted.** Only the last step of formatting is missing: delete `unformatted`, sync the directory, start |
+| Missing | Complete | **Formatted** |
+| Missing | Missing, unfinished or unreadable | **Not prepared, or damaged.** Open error. The PDisk never formats |
+
+- A PDisk answers its first request only after `unformatted` has been deleted durably. So a directory with this file never holds user data, and formatting it again is always safe.
+- The format area inside `unformatted` is checked as on a device today: it must be zero or hold a valid metadata sector. Anything else, for example because of a wrong PDisk key, is an error.
+- Read-only and `MetadataOnly` PDisks use the same table but delete nothing.
+
 **`obliterate <directory>`** knows no configuration, so it creates only what an unformatted PDisk needs:
 
-1. Check the filesystem as at startup (section 12.3). Refuse the directory if it contains anything that a FileSet does not have; `lost+found` is allowed. If `system` is missing, accept the directory only without chunk files and `log`. It is then empty, or an earlier preparation was interrupted.
-2. Lock `system`, if it exists. Refuse if a running process holds the lock.
-3. If `system` exists, overwrite its first 96 KiB with zeros and sync. From here on, the disk counts as unformatted.
-4. Delete `log` and all files in `data/`.
-5. Create or replace `metadata` with zeros, 32 MiB or the value of a new option `--metadata-size`. Create `data/`.
-6. Set `system` to 96 KiB of zeros. If it did not exist, it is created last, so an unfinished preparation never looks like a prepared directory.
-7. Sync all files, `data/` and the directory itself.
+1. Check the filesystem as at startup (section 12.3). Refuse the directory if it contains anything that a FileSet does not have; `lost+found` is allowed. If neither `system` nor `unformatted` exists, accept the directory only without chunk files and `log`. It is then empty, or an earlier preparation was interrupted.
+2. Lock the directory. Refuse if a running process holds the lock.
+3. If `system` exists, overwrite its first 96 KiB with zeros and sync. From here on, the directory no longer counts as formatted.
+4. Delete `log`, `metadata`, a leftover `unformatted.new` and all files in `data/`, and then `system`. Create `data/` if it is missing.
+5. Create `unformatted.new` with zeros: 96 KiB for the format area plus 32 MiB for metadata, or the value of a new option `--metadata-size`. Sync it and rename it to `unformatted`.
+6. Sync `data/` and the directory itself.
+
+If it is interrupted, it has to be repeated: a formatted directory counts as not prepared until step 5 is complete. `disk format <directory>` runs the same steps first.
 
 **First start** of a prepared directory. "As today" refers to `WriteDiskFormat` **[code]**:
 
-1. Check filesystem type, mount options and space: fixed files plus 64 data chunks, about 2.5 GiB. This is a technical minimum, not a useful size (Appendix C). Space held by leftover files counts as free.
-2. Metadata that distconf stored before formatting has already been read into memory, as today.
-3. Write the format record with the "unfinished" mark, as today. From here on, a crash restarts the format.
-4. Delete leftover chunk files and `log`.
-5. Bring `system`, `metadata` and `log` to their final sizes: `fallocate`, zeros, `fsync` of each file. The first 96 KiB of `system` keep the format record. `metadata` may change its size here.
-6. Sync `data/` and the PDisk directory. `O_SYNC` covers a file, but not its directory entry **[kernel]**.
-7. `SetLayout()` switches to the formatted mode.
-8. Write the metadata, then fill the SysLog, as today.
-9. Write the final format record.
+1. Check filesystem type, mount options and space: fixed files plus 64 data chunks, about 2.6 GiB. This is a technical minimum, not a useful size (Appendix C). Space held by leftover files counts as free.
+2. The metadata that distconf stored in `unformatted` has already been read into memory. If it cannot be read, the PDisk does not format. Both as today.
+3. **Check that the metadata fits.** It may use at most half of the slots of the configured `metadata` file, so that a later update always finds free slots for the new copy. If it does not fit, the format fails here. Nothing has been changed, the PDisk names both sizes and still serves metadata requests, and the operator sets a larger `metadata_size`.
+4. Delete what an earlier attempt left: chunk files, `log`, `metadata`, `system`.
+5. Create `system`, `metadata` and `log` with their final sizes: `fallocate`, zeros, `fsync` of each file. Then sync `data/` and the PDisk directory. `O_SYNC` covers a file, but not its directory entry **[kernel]**.
+6. `SetLayout()` switches to the formatted mode.
+7. Write the format record with the "unfinished" mark, as today.
+8. Write the metadata to `metadata`. Read it back and compare it with the copy in memory.
+9. Fill the SysLog, as today.
+10. Write the final format record. From here on, the new copy of the metadata counts.
+11. Delete `unformatted` and sync the directory.
 
-The final record is thus written only when everything it describes is durable. Between steps 3 and 8 the metadata exists only in memory, exactly as on a block device today **[code]**. A crash there loses this disk's copy; distconf keeps copies on other disks.
+- **A crash at any point leaves a readable copy of the metadata.** Until step 10 is complete it is the one in `unformatted`, which no step before the last one touches. After that it is the one in `metadata`, which is durable since step 8.
+- **Any error in steps 4 to 10 is a failed format.** Every write is checked, which `WriteDiskFormat()` does not do today (section 3.2). The final record is not written, the PDisk goes into its error state with the reason, and the next start begins again. If step 11 fails, the next start repeats only this step.
+- The final record is written only when everything it describes is durable.
+- Block devices keep today's order, in which the metadata exists only in memory for a while. P0.10 adds only the two checks: that it fits, and that every write succeeded.
+
+**Copies of the metadata on other disks.** Formatting a FileSet does not rely on them. `obliterate`, a lost filesystem and a replaced disk do, as on block devices. This is the rule for the operator:
+
+- Distconf accepts a configuration only with a quorum: a strict majority of the data centres, each with a strict majority of its drives, and the quorum of every static group **[code]**.
+- All PDisks on one filesystem count as one copy, because they are lost together. **The minimum is that the quorum still exists without any PDisk of this filesystem.** With one filesystem per node and a static group that uses every PDisk **[code]**:
+
+    | Cluster | Must be available besides this filesystem |
+    |---|---|
+    | `mirror-3-dc`, 3 nodes × 3 PDisks, each node is a data centre | Both other filesystems, with at most one PDisk missing in total |
+    | `block-4-2`, 8 nodes × 1 PDisk | 6 of the other 7 |
+    | 1 node | Cannot be met |
+
+- If the minimum is not met, for example on a cluster with one node, the operator must not obliterate the directory before saving the metadata: `disk metadata read` before, `disk metadata write` into the prepared directory afterwards, and only then start `ydbd`. Both commands exist **[code]** and must work with a directory (F8).
 
 ## 12. Failures and durability
 
@@ -869,9 +997,10 @@ The final record is thus written only when everything it describes is durable. B
 
 | Event | Guarantee | Mechanism |
 |---|---|---|
-| Process crash or power loss during file creation | At most an unused file | Handed out only after both `fsync` calls |
+| Process crash or power loss during file creation | At most unused files | Handed out only after both `fsync` calls have succeeded |
 | The same during deletion | At most an unused file that reappears | Deleted only after the freeing record is durable |
-| The same during formatting | The format starts again | The final record is written last |
+| The same during formatting | The format starts again, and the metadata of distconf is still readable | The final record is written last, and `unformatted` is deleted only after it |
+| Restart with the log at its highest occupancy | The PDisk starts, and VDisks can cut the log | Restart reserve and margin (section 7.1) |
 | Torn write | Detected as today | Sector hashes, 3 replicas of SysLog and next-chunk references |
 | Write to an owned chunk on a full filesystem | Succeeds | Blocks reserved in advance. 1,024 of 1,024 writes succeeded on ext4 with no space available and on XFS with 0.1 MiB available **[exp]** |
 | Log write on a full filesystem | Succeeds | The log file is fully allocated and overwritten at format time |
@@ -882,10 +1011,13 @@ Filesystems keep a small internal reserve for metadata changes that such writes 
 
 | Error | Meaning | Reaction |
 |---|---|---|
-| `ENOSPC` or `EDQUOT` while creating a file | Space | Delete the partial file, set growth to 0, retry later. Not a device error |
+| `ENOSPC` or `EDQUOT` while creating a chunk file, also from the `fsync` of the file or of the directory | Space | Delete the partial files, set growth to 0, retry later. Not a device error: the files are new, and nobody has written to them |
 | `ENOSPC` on a write to an owned chunk | The reservation was lost | PDisk error state with a specific reason; no process abort |
-| `EMFILE`, `ENFILE` | Descriptor limit | Shrink the cache, retry for 1 s; then PDisk error state |
-| `EIO`, `EROFS`, or a failed `fsync` | Broken storage or read-only remount | PDisk error state, as for a broken device. A failed `fsync` is not retried |
+| `EMFILE`, `ENFILE` | Descriptor limit | Close idle files and try again for up to 5 s, on the `TFileSetOps` thread; then PDisk error state. Other requests go on (section 5.6) |
+| Any other error of a file or directory sync, such as `EIO`, `EROFS` or `EINVAL` | Broken storage, read-only remount, or a filesystem that cannot sync | PDisk error state, as for a broken device. No chunk of the batch becomes READY. A failed sync is never retried: Linux can report success for the next call although data was lost **[kernel]** |
+| `EIO` or `EROFS` elsewhere | Broken storage or read-only remount | PDisk error state |
+| Any error while formatting | | Failed format. The metadata stays in `unformatted` (section 11.4) |
+| Log pool at its highest occupancy | VDisks do not cut the log | Log writes get `OUT_OF_SPACE`, as today. No process abort, and a restart works (section 7.1) |
 | A chunk file disappears at runtime | External interference | PDisk error state with the file name, once it is noticed (section 12.3) |
 | Any failed check at start | Wrong directory, filesystem, permissions or lock | Open error with a reason; no process abort, no endless retry |
 | Unknown errno | | PDisk error state instead of today's abort |
@@ -901,16 +1033,16 @@ At startup:
 - Rejected: anything except ext4 and XFS, mounts with write barriers disabled, and filesystems on which `O_DIRECT` does not work.
 - Two PDisk directories may not contain each other. The same directory under two names is caught by the lock.
 
-While running, `TFileSetOps` compares the directory with the expected set of files every few minutes. I/O to a file that is already open keeps working after somebody deletes the file, so the loss would otherwise stay unnoticed until the next restart. The same check looks for shared blocks, a few files at a time, and reports them as a lost reservation (section 15.4).
+While running, `TFileSetOps` compares the directory with the expected set of files every few minutes. I/O to a file that is already open keeps working after somebody deletes the file, so the loss would otherwise stay unnoticed until the next restart. The same check looks for shared blocks, a few files at a time, and reports them as a lost reservation (section 15.4). How much it disturbs normal I/O is **[unmeasured]** (L12).
 
 ## 13. Observability
 
 **PDisk counters**, new `fileset` group:
 
-- READY chunks, chunks being created, deletion queue.
+- READY chunks, chunks being created, size and duration of the creation batches, deletion queue.
 - Waiting reservations by class; refused ones by reason (space, timeout).
-- Creation and deletion time, errors by errno, open descriptors, cache misses.
-- Effective pool, READY minimum, log pool size and use, including the static part.
+- Deletion time, errors by errno, open files; number and duration of the waits for an `open`.
+- Effective pool, READY minimum, log pool size and use, including the static part and the chunks taken from the restart reserve.
 - `SpaceLimitedBy`: logical capacity, configured limit, directory quota, filesystem or inodes. It names the term that currently limits growth in section 8.1.
 
 **Filesystem counters**, one group per filesystem:
@@ -925,7 +1057,7 @@ While running, `TFileSetOps` compares the directory with the expected set of fil
 - The health check's existing space thresholds become meaningful through honest sizes. New messages: the filesystem is low because of other software, the block colour is not enabled, several fail domains of a group share a filesystem.
 - `disk info <directory>` prints the layout without starting the PDisk.
 
-Suggested alerts: `SpaceLimitedBy` is "filesystem" or "inodes"; READY below its minimum for 5 minutes; any lost reservation; reservations refused after a timeout; log pool at LIGHT_YELLOW or worse.
+Suggested alerts: `SpaceLimitedBy` is "filesystem" or "inodes"; READY below its minimum for 5 minutes; any lost reservation; reservations refused after a timeout; log pool at LIGHT_YELLOW or worse; any chunk taken from the restart reserve of the log.
 
 ## 14. Security
 
@@ -948,6 +1080,7 @@ Suggested alerts: `SpaceLimitedBy` is "filesystem" or "inodes"; READY below its 
 | `TotalSize` means physical capacity | Monitoring, scripts | Release note; logical size is a new field |
 | `OUT_OF_SPACE` can occur while the logical disk is almost empty | Operators | `SpaceLimitedBy` |
 | No descriptor for direct I/O | DDisk | Existing fallback; not supported for DDisk pools in v1 |
+| A chunk read or write can wait until its file is open | Users of chunk I/O | None. It looks like a slower request, and it needs more chunk files than the limit of open files |
 
 ### 15.2 Changes that also affect block devices
 
@@ -955,8 +1088,10 @@ Suggested alerts: `SpaceLimitedBy` is "filesystem" or "inodes"; READY below its 
 |---|---|
 | Unknown or new I/O errors end in the PDisk error state (P0.1) | Replaces a process abort |
 | A failed `Setup()` is an open error; `TryAgain` is retried a limited number of times (P0.1) | Replaces an abort or an endless loop |
-| Used log chunks are charged first to the common part, then to the static part; a second attempt in `Reset()` starts clean (P0.7) | A PDisk whose log is nearly full can restart and knows its free space; nothing changes otherwise |
+| Used log chunks are charged as in normal operation, first to the common part, then to the static part, each up to its limit; a second attempt in `Reset()` starts clean (P0.7) | A PDisk whose log is nearly full can restart and knows its free space; nothing changes otherwise |
 | Refused reservations in replication, full synchronization and chunk keeper (P0.8) | The VDisk waits instead of entering the error state |
+| A log record is refused when the flush after it might not find a chunk; a start may take a log chunk that normal operation cannot take (P0.9) | Replaces a process abort and a PDisk that does not start. A full log refuses records up to one eighth of a chunk earlier |
+| Formatting checks that the metadata fits and that every write succeeded (P0.10) | A format that would lose the metadata of distconf without a word now ends in an error. If the metadata does not fit, nothing has been overwritten |
 | `GetFileSetControl()`, four chunk counters, size of the `OwnerSystemReserve` record as a parameter | None. The defaults give today's behaviour |
 
 The on-disk format, the choice of chunks and the I/O path of block devices do not change.
@@ -974,22 +1109,38 @@ The on-disk format, the choice of chunks and the I/O path of block devices do no
 - Tools must preserve full allocation: `cp -a --reflink=never --sparse=never`, or `tar`. Startup repairs lost reservations if there is enough space, and refuses to start otherwise.
 - **On XFS, a plain `cp -a` also harms the original.** Both files then share their blocks, and the next write to a shared block needs new space. On a full filesystem, every write into the original failed with `ENOSPC` until the copy was deleted **[exp]**. Never make such a copy of a running PDisk. The next start checks and repairs the original too (section 6.6).
 - Never run the original and the copy at the same time. Both would claim to be the same VDisks.
-- **A copy is not a backup.** An older copy lacks writes that the group already acknowledged. If a disk is lost, obliterate the directory and let replication rebuild it. Use `ydb tools dump` or backup collections for backups.
+- **A copy is not a backup.** An older copy lacks writes that the group already acknowledged. If a disk is lost, obliterate the directory and let replication rebuild it. First check that enough copies of the distconf metadata remain (section 11.4). Use `ydb tools dump` or backup collections for backups.
 - Snapshots of a running filesystem are not supported.
 
 ## 16. Tradeoffs
 
 | Topic | Cost | Mitigation |
 |---|---|---|
-| **Extra writes on first use** | A 4 KiB synchronous write into allocated but never written space caused 3 device writes, 16 KiB and 2 flushes on ext4. Into already written space it was 2 writes, 4 KiB and 1 flush **[exp]** | The log is overwritten at format time. Data chunks mostly receive large writes. Zeroing data chunks in advance could be added later |
-| **Many small files** | About 2 flushes per created file **[exp]**, one descriptor per open file | Batches, READY pool, 32 MiB chunks |
+| **Extra writes on first use** | A 4 KiB synchronous write into allocated but never written space caused 3 device writes, 16 KiB and 2 flushes on ext4. Into already written space it was 2 writes, 4 KiB and 1 flush **[exp]** | The log is overwritten at format time. Data chunks mostly receive large writes. Zero fill stays an open question (Q13) |
+| **Many small files** | About 2 flushes for a single created file and 9 for a batch of 8 **[exp]**; one descriptor per open file | Batches, READY pool, 32 MiB chunks |
 | **Inodes** | One per existing chunk; 32,768 for 1 TiB | Free inodes are part of the space formula; READY covers short shortages |
 | **Fragmentation** | `fallocate` on a nearly full filesystem returns many extents | The reserve keeps some space free; extent count is available for diagnostics |
 | **Noisy neighbours** | Other software takes space or disk bandwidth | Reserve, emergency chunks and separate counters for space. No protection for bandwidth |
 | **"No space" has two meanings** | Filesystem full or PDisk full | One set of colours for the system, `SpaceLimitedBy` for people |
-| **Reserved space** | Log, metadata and READY chunks are taken even when idle: 1.0 to 1.2 GiB per PDisk with two VDisks | Fewer PDisks per filesystem; smaller log pool later |
+| **Reserved space** | Log, metadata and READY chunks are taken even when idle: 1.1 to 1.2 GiB per PDisk with two VDisks | Fewer PDisks per filesystem; smaller log pool later |
 | **Unused space with several PDisks** | Equal shares are safe but leave some space unused when load is uneven (section 8.1) | Weights and limits per PDisk; one PDisk per filesystem where redundancy allows it |
 | **Shred builds** | Two extra chunk writes per deleted file | READY pool; only in builds with shred support |
+
+### 16.1 Performance choices of v1
+
+v1 takes the safe or the simple option wherever the evidence does not decide.
+
+| Choice | v1 | What is known | **[unmeasured]** | Decided by |
+|---|---|---|---|---|
+| Sync mode (5.8) | `O_SYNC` for every write | `O_DSYNC` caused the same number of device writes and flushes, on loop devices without FUA **[exp]** | Latency; devices with FUA; durability of `O_DSYNC` in a power loss | Q12: L7 and L14 |
+| First write into a new chunk (6.3) | `fallocate` only | 4 KiB writes: 2 flushes instead of 1; 16 instead of 4 KiB on ext4 **[exp]** | Latency; effect on a VDisk; extra bytes that a zero fill writes in practice | Q13: L8 |
+| Creation batches (6.3) | Up to 8 files, one sync at a time | Flushes per batch **[exp]** | Time until READY; effect on log writes | Q14: L9 |
+| Open files (5.6) | Up to 4,096 per PDisk, opened before use and never on the submit thread | A blocked submit thread stops the PDisk **[code]** | Duration of an `open`; kernel memory; time to open all files at startup | Q15: L10, L13, DR4 |
+| Group commit, io_uring (5.8) | Not in v1 | A batch within one buffer is one write already **[code]** | Gain for larger batches | Later. L1 reports the batches on FileSet |
+
+**Real SATA and NVMe devices are required before a sync mode or a zero fill can become the default.** None was available for this document: the machine has only virtual disks, and neither they nor its loop devices report FUA. Until L7 and L8 have run on such devices, the default stays `O_SYNC` and `fallocate` without zero fill, and Q12 and Q13 stay open.
+
+For the target deployment, p99 at low load matters more than peak throughput.
 
 ## 17. Risks
 
@@ -1003,22 +1154,29 @@ The on-disk format, the choice of chunks and the I/O path of block devices do no
 | Operators put too many PDisks on one filesystem | One failure exceeds the failure model | Documentation, health check |
 | Quotas are set too high | The physical limit is hit first, for all databases in the pool | Block colour as backstop, warning about overcommit |
 | Correctness depends on kernel behaviour | Different results on other kernels | Fixed list of tested kernels and filesystems |
+| All performance evidence comes from loop devices | v1 is slower on real devices than it could be | Safe defaults; L7 to L14 on real devices before any of them changes (section 16.1) |
 
 ## 18. Open questions
 
+All questions of revision 3 are still open. Q12 to Q15 are new. Where a measurement decides, the question names it. If that measurement cannot be made in time, the default stays and so does the question.
+
 | # | Question | Proposed default | Decide before |
 |---|---|---|---|
-| Q1 | Is 16 log chunks enough for the target load? | Yes, to be confirmed by P0.3 | Phase 2 |
-| Q2 | Can chunks be 16 MiB or smaller? Mirrored groups store whole blobs of up to 10 MiB, so a 16 MiB chunk fits only one of the largest | Stay at 32 MiB | Phase 1 |
+| Q1 | Is a log pool of 17 chunks enough for the target load? | Yes, to be confirmed by P0.3 | Phase 2 |
+| Q2 | Can chunks be 16 MiB or smaller? Mirrored groups store whole blobs of up to 10 MiB, so a 16 MiB chunk fits only one of the largest. Different sizes on one filesystem are no obstacle (section 8.1) | Stay at 32 MiB | Phase 1 |
 | Q3 | Should BSC know which PDisks share a filesystem and enforce placement? | Document in v1, enforce later | Phase 5 |
 | Q4 | Must several `ydbd` processes on one filesystem be supported fully? | No, use per-PDisk limits | Phase 4 |
 | Q5 | Should filesystem project quotas be an official way to cap a PDisk? | Supported if present, not required. Tested only on XFS so far | Phase 4 |
 | Q6 | Is HDD needed? | Not in v1 | After v1 |
 | Q7 | Should a missing chunk file, or a lost reservation that cannot be repaired, stop the whole PDisk or only the affected VDisk? | Whole PDisk: simple and visible | Phase 3 |
 | Q8 | Should quotas follow physical space automatically? | Later | Phase 6 |
-| Q9 | Should the metadata limit of about 16 MiB per record be lower? The largest real distconf record was not measured | 32 MiB file | Phase 1 |
+| Q9 | Should the metadata limit of about 16 MiB per record be lower? The largest real distconf record was not measured. A record that is too large now stops the format instead of getting lost (section 11.4) | 32 MiB file | Phase 1 |
 | Q10 | Can the CI environment mount small ext4 and XFS images? I could not determine this from the repository | Plan for a dedicated privileged job | Phase 0 |
 | Q11 | Is an emergency reserve of 12 chunks enough with 4 or more VDisks per PDisk? | Yes, to be confirmed by S2 | Phase 4 |
+| Q12 | May writes to user chunks, `log` and formatted `metadata` use `O_DSYNC`? Decided by L7 on real SATA and NVMe devices, with their FUA support recorded, and by the power-loss test L14. Shred needs its own proof: Appendix B.12 repeated with `O_DSYNC` | `O_SYNC` for every write | Phase 7, when the v1 defaults are frozen |
+| Q13 | Should new chunk files be filled with zeros, always or while the PDisk is idle? Decided by L8 on real SATA and NVMe devices: latency of the first writes against the extra bytes written | No, `fallocate` only | Phase 7 |
+| Q14 | How many files should a creation batch have, and should its syncs overlap? Decided by L9: time until READY and effect on log writes | At most 8 files, one sync at a time | Phase 7 |
+| Q15 | Is 4,096 a good limit for open files per PDisk? Decided by L10 (wait for an `open`), L13 (memory) and DR4 (time to open all files at startup) | 4,096 | Phase 7 |
 
 ---
 
@@ -1049,19 +1207,24 @@ P5 can start after P1. Its functional tests for a full filesystem (S1 to S4) nee
 | ID | Work item | Components | Invasiveness | Risk |
 |---|---|---|---|---|
 | P0.1 | I/O errors never abort the process or loop forever. Map `ENOSPC`, `EDQUOT`, `EROFS`, `EFBIG`; unknown values become a device error. Both backends in `aio_linux.cpp`: libaio, and io_uring, which maps only `ENOSPC` today. In `TRealBlockDevice::Initialize()`, every failed `Setup()` is an open error with a reason, and `TryAgain` is limited | `ydb/library/pdisk_io/aio_linux.cpp`, `aio.h`, `blobstorage_pdisk_blockdevice_async.cpp` | Low | Medium: affects all PDisks |
-| P0.2 | `IFilesystemOps` with a Linux implementation and a test double that models capacity, inodes, directory quotas, delayed freeing, errors and loss of unsynced changes | `ydb/library/pdisk_io` | Low | Low |
+| P0.2 | `IFilesystemOps` with a Linux implementation and a test double that models capacity, inodes, directory quotas, delayed freeing, errors and loss of unsynced changes. Every call returns its `errno`; file and directory syncs call `fsync` directly, not the helpers of `util` (section 6.3 of the specification). The double can fail each call with any `errno` | `ydb/library/pdisk_io` | Low | Low |
 | P0.3 | Measure log use, per-VDisk floor and overhead on current code. Use a file-backed PDisk with `EnablePDiskLogForSmallDisks` and a small `MaxCommonLogChunksSSD`. The logical size must be above 200 GiB, because below it the configured value is interpolated | Measurement only | None | Low |
 | P0.4 | Test environment with small ext4 and XFS filesystems; answer Q10 | CI, test harness | Low | Low |
 | P0.5 | Fix a 32-bit overflow in `TPDisk::TrimAllUntrimmedChunks` (see below) | `blobstorage_pdisk_impl.cpp` | Low | Low |
 | P0.6 | Audit all users of chunk reservation and space reports for ordering, timing and "total never changes" assumptions. Appendix A.2 is a first pass for reservations | VDisk, DDisk, incrhuge, BSC | None | Medium |
-| P0.7 | Restart with a nearly full log, when the log has its own pool: charge used chunks to the common part first, then to the static part, and clear the shared quota before a second attempt (see below) | `TChunkTracker::Reset` | Low | Medium: startup of all PDisks with a separate log |
+| P0.7 | Restart with a nearly full log, when the log has its own pool: charge used chunks to the common part first, then to the static part, each up to its limit in normal operation, and the rest to the restart reserve; clear the shared quota before a second attempt (see below) | `TChunkTracker::Reset` | Low | Medium: startup of all PDisks with a separate log |
 | P0.8 | A refused reservation must not end in the VDisk error state: replication, full synchronization and the chunk keeper wait and ask again. The retry needs a pause; the user of the chunk keeper repeats failed requests at once today. Not included: the incremental huge-blob keeper (`incrhuge`), because VDisks do not use it (Appendix A.2) | `vdisk/repl`, `vdisk/syncer`, `vdisk/chunk_keeper`, `vdisk/synclog/phantom_flag_storage` | Low to medium | Medium: affects all VDisks |
+| P0.9 | A full log pool must neither abort the process nor prevent a start: the margin at the end of the last chunk, and the restart reserve for a log with its own pool (rules 2 to 4 of section 7.1 of the specification; see below) | `TPDisk::LogWrite`, `PreallocateLogChunks`, `AllocateLogChunks`, `InitCommonLogger`, `LogNonceJump`, `TChunkTracker` | Low to medium | Medium: log path of all PDisks |
+| P0.10 | Formatting must not lose metadata without an error: check before the first write that it fits, return write errors to `WriteDiskFormat`, and fail the format if a write failed (see below) | `WriteDiskFormat`, `WriteMetadataSync`, `PwriteSync` and `TCompletionSignal` | Low | Medium: formatting of all PDisks |
+| P0.11 | Compare sync modes (L7), first writes (L8) and creation batches (L9) with a small stand-alone program on real SATA and NVMe devices, and record their FUA support. This needs no FileSet code. If no such devices are available, note that and go on: the defaults stay as they are | Measurement only | None | Low |
 
-P0.5, P0.7 and P0.8 were found while reading the code. They exist today, are independent of this feature, and deserve their own bug fixes:
+P0.5 and P0.7 to P0.10 were found while reading the code. They exist today, are independent of this feature, and deserve their own bug fixes:
 
 - **P0.5.** The function computes `idx * Format.ChunkSize` from two 32-bit values, so offsets above 4 GiB wrap around and the wrong area would be trimmed. It runs only with `TrimEntireDeviceOnStartup`, which is off by default.
 - **P0.7.** Two faults in `TChunkTracker::Reset()`. A PDisk whose log uses the static part cannot restart. And if the first attempt fails, the second one counts the chunks of all VDisks twice: the PDisk then reports too little free space, or does not start if about half of the pool is in use. Shown with the original tracker code in a stand-alone program (Appendix B.8), not on a running PDisk. The first step is a test that reproduces both on a PDisk.
 - **P0.8.** Found by reading the code, not reproduced. On a block device it needs a PDisk that is almost full before replication or synchronization starts.
+- **P0.9.** `LogFlush()` needs a new log chunk if a batch ends in the last usable sector of a chunk. If the pool has none left, the process aborts. A start has the same need and fails. Both were found by reading the code and reached in a model of the log (Appendix B.13), not on a running PDisk. With today's rules, a full log ended in the abort in up to 25 of 200 model runs; in the others the record was refused properly. The first step is a test that reproduces both on a PDisk.
+- **P0.10.** Found by reading the code, not reproduced. The result of `WriteMetadataSync()` is ignored, and `TCompletionSignal` signals success and failure alike, so `PwriteSync()` cannot report an error. On a block device the metadata still exists only in memory for a while during formatting; closing that gap would need a different layout and is not part of this item.
 
 **Done when:**
 
@@ -1069,20 +1232,23 @@ P0.5, P0.7 and P0.8 were found while reading the code. They exist today, are ind
 - P0.3 has produced log pool, floor and overhead numbers for 1, 2 and 4 VDisks per PDisk, and section 7.1 of the specification is confirmed or corrected.
 - The audit lists every caller with a verdict.
 - A VDisk whose reservation is refused stays READY and continues when space returns.
+- A PDisk with a full log pool refuses log writes instead of aborting, and restarts from its highest log occupancy with every possible recovered position.
+- A format whose metadata does not fit changes nothing on the disk, and a failed metadata write makes the format fail.
+- P0.11 has produced its numbers, or the missing devices are recorded.
 
 ### Phase 1. File backend with all chunks created in advance
 
-Depends on P0.1, P0.2, and the answers to Q2 and Q9.
+Depends on P0.1, P0.2, P0.10, and the answers to Q2 and Q9.
 
 | ID | Work item | Components | Invasiveness | Risk |
 |---|---|---|---|---|
-| P1.1 | `TAsyncIoContextFileSet`: address translation in both modes, descriptor cache | `ydb/library/pdisk_io` | Low, new code | Medium |
-| P1.2 | Format flag and layout record in every function listed in section 5.3 of the specification, including re-encryption; formatting a directory in the order of section 11.4 | `blobstorage_pdisk_data.h`, `blobstorage_pdisk_tools.*`, `blobstorage_pdisk_actor.cpp`, `WriteDiskFormat`, `ReadChunk0Format`, `WriteApplyFormatRecord` | Medium | High: on-disk format |
-| P1.3 | Metadata before formatting: size from `GetUnformattedSize()` instead of `DetectFileParameters()`; carry it over when `metadata` changes its size | `blobstorage_pdisk_impl_metadata.cpp` | Medium | Medium |
-| P1.4 | Startup checks: lock, filesystem type, mount options, `O_DIRECT`, missing mount | PDisk actor, `ydb/library/pdisk_io` | Low | Low |
+| P1.1 | `TAsyncIoContextFileSet`: address translation in all modes, open files with their limit, `sync_mode` | `ydb/library/pdisk_io` | Low, new code | Medium |
+| P1.2 | Format flag and layout record in every function listed in section 5.3 of the specification, including re-encryption; the states of a directory and formatting in the order of section 11.4, with every write checked | `blobstorage_pdisk_data.h`, `blobstorage_pdisk_tools.*`, `blobstorage_pdisk_actor.cpp`, `WriteDiskFormat`, `ReadChunk0Format`, `WriteApplyFormatRecord` | Medium | High: on-disk format |
+| P1.3 | Metadata before formatting in `unformatted`: size from `GetUnformattedSize()` instead of `DetectFileParameters()`. While formatting: check that it fits, write the new copy, read it back, and only at the end delete the old one | `blobstorage_pdisk_impl_metadata.cpp`, `WriteDiskFormat` | Medium | Medium |
+| P1.4 | Startup checks: lock on the directory, filesystem type, mount options, `O_DIRECT`, missing mount | PDisk actor, `ydb/library/pdisk_io` | Low | Low |
 | P1.5 | `obliterate`, `format` and `info` for directories; `pdisktool` | `ydb/core/driver_lib/cli_utils/cli_cmds_disk.cpp`, `cli_cmds_format_info.cpp`, `ydb/tools/pdisktool` | Low | Low |
 | P1.6 | Make the PDisk unit-test context configurable by backend | `ydb/core/blobstorage/pdisk/ut` | Low | Low |
-| P1.7 | Control path: `IFileSetControl`, `GetFileSetControl()` in `IAsyncIoContext` and `IBlockDevice`, `SetLayout()`, references per request, files opened in `Submit()`, error reason in the PDisk state | `aio.h`, `blobstorage_pdisk_blockdevice.h`, `blobstorage_pdisk_blockdevice_async.cpp`, `TPDisk::Initialize` | Medium | Medium: shared interfaces |
+| P1.7 | Control path: `IFileSetControl`, `GetFileSetControl()` in `IAsyncIoContext` and `IBlockDevice`, `SetLayout()`, references per request, error reason in the PDisk state. Chunks are pinned before a request is queued; the `TFileSetOps` thread, with opening files as its first task (section 5.6) | `aio.h`, `blobstorage_pdisk_blockdevice.h`, `blobstorage_pdisk_blockdevice_async.cpp`, `TPDisk::Initialize`, `TPDisk::PreprocessRequest` | Medium | Medium: shared interfaces |
 
 **Done when:**
 
@@ -1090,15 +1256,17 @@ Depends on P0.1, P0.2, and the answers to Q2 and Q9.
 - `TPDiskFIT` passes on FileSet.
 - A key rotation keeps the layout record.
 - The format record of a newly formatted block-device PDisk has the same size and layout as before the change.
+- A crash at any step of the first format, and metadata that does not fit, leave a readable copy of the metadata.
+- No filesystem call runs on the submit thread. With fewer allowed open files than chunks, log writes do not wait for an `open`.
 
 ### Phase 2. Separate service areas
 
-Depends on phase 1, P0.7 and the answer to Q1.
+Depends on phase 1, P0.7, P0.9 and the answer to Q1.
 
 | ID | Work item | Components | Invasiveness | Risk |
 |---|---|---|---|---|
 | P2.1 | Separate free lists for log and data, chosen by index range | `TKeeper`, its callers | Medium | High: allocation core |
-| P2.2 | Fixed log pool from the layout record; static part always set aside; quota records of section 7.2, including metadata and the size of `OwnerSystemReserve` | `InitializeKeeperLogParams`, `TChunkTracker::Reset`, `TKeeperParams` | Medium | High |
+| P2.2 | Fixed log pool from the layout record; static part of at least 3 chunks, always set aside; restart reserve from the free log list (section 7.1); quota records of section 7.2, including metadata and the size of `OwnerSystemReserve` | `InitializeKeeperLogParams`, `TChunkTracker::Reset`, `TKeeperParams`, `AllocateLogChunks` | Medium | High |
 | P2.3 | Metadata in its fixed range, configurable size | `InitFormattedMetadata` | Low | Low |
 | P2.4 | Four free-chunk counters; every user moved to the right one (section 7.4) | `TKeeper`, `TPDisk`, `TPDiskMon::UpdateStats`, compaction arbiter | Medium | Medium |
 
@@ -1106,7 +1274,9 @@ Depends on phase 1, P0.7 and the answer to Q1.
 
 - With the user pool exhausted, log writes succeed and the log colour is unchanged.
 - With the log pool full, user chunks are untouched.
-- A PDisk restarts with any number of used log chunks from 0 to `L`, with and without static VDisks, and counts every chunk once.
+- `Reset()` accepts any number of used log chunks from 0 to `L`, with and without static VDisks, and counts every chunk once.
+- A PDisk restarts from the highest log occupancy of section 7.1, for every recovered position including the last usable sector and the end of the chunk, and also many times in a row. Afterwards its VDisks can cut the log.
+- After the ordinary log writes of dynamic VDisks are refused, a static VDisk still gets a log chunk.
 
 ### Phase 3. Chunk files on demand
 
@@ -1115,8 +1285,8 @@ Depends on phase 2, the P0.6 audit, P0.8 and the answer to Q7.
 | ID | Work item | Components | Invasiveness | Risk |
 |---|---|---|---|---|
 | P3.1 | READY and ABSENT states and lists | `TChunkState`, `TKeeper` | Medium | High |
-| P3.2 | `TFileSetOps` thread: create, delete, scan. Files are attached before use, and detached, drained and closed before deletion | New code, `IFileSetControl` | Medium | High: use after close |
-| P3.3 | Waiting reservations: charge at admission, classes, limits per class, all answers of section 6.4 | `TPDisk::ChunkReserve`, `TPDisk::Update`, `TKeeper` | Medium | High |
+| P3.2 | `TFileSetOps`: create in batches in the order of section 6.3, delete, scan. A chunk becomes READY only after both syncs returned 0. Files are attached and open before use, and detached, drained and closed before deletion. `create_parallel_syncs` and `chunk_prepare` for L8 and L9 | New code, `IFileSetControl` | Medium | High: use after close |
+| P3.3 | Waiting reservations: charge at admission, classes, limits per class, all answers of section 6.4. The admission check is one function, so that P4.2 can call it again | `TPDisk::AllocateChunkForOwner`, `TPDisk::ChunkReserve`, `TPDisk::Update`, `TKeeper` | Medium | High |
 | P3.4 | Implicit allocation from READY only; chunk locks | `TPDisk::PreprocessRequest`, `LockChunksForOwner` | Low | Medium |
 | P3.5 | File deletion on every release path | `ReturnChunkToFreeList` and callers | Medium | High: possible data loss |
 | P3.6 | Startup reconciliation as a new initialization phase: chunk files and fixed files, holes and shared blocks, repair, read-only mode | Recovery path, `IFilesystemOps` | Medium | High |
@@ -1125,8 +1295,9 @@ Depends on phase 2, the P0.6 audit, P0.8 and the answer to Q7.
 **Done when:**
 
 - Crash injection at every step of creation and deletion never loses a committed chunk.
+- A failed sync of a chunk file or of the directory, with any `errno`, never leads to a READY chunk.
 - The space used matches chunks in use + READY + fixed files.
-- No filesystem call runs on the PDisk thread or under `StateMutex`.
+- No filesystem call runs on the PDisk thread, on the submit thread or under `StateMutex`.
 - Every reservation gets at most one answer under random load, owner removal and PDisk stop.
 - The `ShredPDisk` suite finishes on a FileSet. In shred builds, no dirty file is deleted before both passes are on disk, also after a crash.
 
@@ -1136,15 +1307,16 @@ Depends on phase 3 and the answers to Q4, Q5 and Q11.
 
 | ID | Work item | Components | Invasiveness | Risk |
 |---|---|---|---|---|
-| P4.1 | `TFilesystemSpaceBroker` with the formula of section 8.1: directory quotas, inodes, limits, weights, files being created, differences that never go below zero, fallback if `statvfs` fails on the mount point | New code, NodeWarden | Low | Medium |
-| P4.2 | Runtime pool limit with the full sequence and the damping of section 8.2. Waiting reservations are checked against the new limit before the old one changes | `TChunkTracker`, `TPDisk::Update` | Low to medium | Medium |
+| P4.1 | `TFilesystemSpaceBroker` with the formula of section 8.1: one budget in bytes and one in files, chunk size per PDisk, directory quotas, inodes, limits, weights, files being created, differences that never go below zero, fallback if `statvfs` fails on the mount point | New code, NodeWarden | Low | Medium |
+| P4.2 | Runtime pool limit with the full sequence and the damping of section 8.2. When the pool shrinks, the charges of the waiting reservations are released, the limits change, and each reservation runs through the admission check of P3.3 again | `TChunkTracker`, `TPDisk::Update` | Low to medium | Medium |
 | P4.3 | Emergency reserve: fixed colour floors, READY minimum, and a system reserve of at least 3 for FileSet at both call sites of `SetAllocationReserves()` (section 6.2) | `TKeeperParams`, `TFileSetOps`, `TPDisk::AllocateChunkForOwner`, `TPDisk::UpdateCompactionArbiter` | Low | Medium |
 | P4.4 | Reported sizes and sensors | `TPDisk::WhiteboardReport`, `TPDiskMon`, protos | Low | Medium |
 | P4.5 | Startup order: broker and first `statvfs` before `Keeper.Reset()` | Recovery path | Low | Medium |
 
 **Done when:**
 
-- With three PDisks on one filesystem, the sum of their promises never exceeds the free space minus the reserve.
+- With three PDisks on one filesystem, also with different chunk sizes, the sum of their promises never exceeds the free space minus the reserve.
+- After a shrink, every reservation that still waits would also be admitted if it arrived now.
 - A directory quota or a limit on one PDisk does not reduce the space of the others.
 - Filling the filesystem from outside causes no crash, no PDisk or VDisk error state and no self-heal. User writes stop with at least 13 READY chunks left, compaction frees space, and after a cleanup writes resume without a restart.
 - A PDisk starts on a full filesystem with any number of READY chunks, including none.
@@ -1157,7 +1329,7 @@ Depends on phase 1 and the answer to Q3; functional tests S1 to S4 also need pha
 |---|---|---|---|---|
 | P5.1 | `TFileSetConfig`, feature flag with the rules of section 11.3, immediate controls | `blobstorage_pdisk_config.proto`, `feature_flags.proto`, `config.proto`, C++ `TPDiskConfig`, NodeWarden | Low | Low |
 | P5.2 | No slot inference and no type guessing for directories | `node_warden_pdisk.cpp`, `RetrieveDeviceType` | Low | Low |
-| P5.3 | YAML validation with clear errors, including `expected_slot_size` and `max_slots` | `ydb/library/yaml_config`, `ydb/tools/cfg` | Low | Low |
+| P5.3 | YAML validation with clear errors, including `expected_slot_size`, `max_slots` and a `log_pool_chunks` below 8 | `ydb/library/yaml_config`, `ydb/tools/cfg` | Low | Low |
 | P5.4 | Static group and distconf bootstrap on FileSet | NodeWarden, distconf | Low | Medium |
 | P5.5 | FileSet option in the test harness and `local_ydb` | `ydb/tests/library/harness`, `ydb/public/tools` | Low | Low |
 
@@ -1182,7 +1354,7 @@ Depends on all other phases.
 | ID | Work item |
 |---|---|
 | P7.1 | Failure-injection and stability tests, including a nemesis that fills a filesystem |
-| P7.2 | Performance smoke tests; adjust defaults |
+| P7.2 | Performance tests L1 to L13 and the power-loss test L14; freeze the v1 defaults. Q12 to Q15 are answered from the results. Where a device or a result is missing, the safe default stays and the question remains open |
 | P7.3 | Documentation: requirements, deployment, sizing and quotas (including long outages and the ext4 root reserve), "disk is full" guide, copying rules, glossary |
 | P7.4 | Compatibility tests; release notes |
 
@@ -1209,8 +1381,9 @@ Depends on all other phases.
 - Coordination between several `ydbd` processes.
 - Automatic quotas.
 - Changing logical capacity and log pool size online.
-- Direct I/O for DDisk; an io_uring backend.
-- Zeroing data chunks in advance; HDD profile.
+- Group commit: write without a sync flag and call `fdatasync` once per batch (section 5.8 of the specification).
+- An io_uring backend, also with registered files; direct I/O for DDisk.
+- HDD profile.
 - Service files on a different filesystem than data files.
 
 ---
@@ -1234,18 +1407,19 @@ Most tests run without a real full disk. The `IFilesystemOps` test double models
 | ID | What | Notes |
 |---|---|---|
 | T1 | Backend parameter in `TActorTestContext`: SectorMap, file, FileSet | Existing PDisk tests then run on FileSet |
-| T2 | `IFilesystemOps` test double | Includes "crash" (drops everything not synced), inodes, directory quotas and shared blocks |
+| T2 | `IFilesystemOps` test double | Includes "crash" (drops everything not synced), inodes, directory quotas and shared blocks. Every call, also each sync, can fail with any `errno`, and `open` can be delayed |
 | T3 | Small ext4 and XFS filesystems | Loop mounts need root, so probably a separate job (Q10) |
 | T4 | FileSet option in the Python harness | `kikimr_config.py` already creates file-backed PDisks |
 | T5 | Test hook that sets the free space seen by the broker | Lets functional tests run without T3 |
 | T6 | Nemesis that fills and empties a filesystem | `ydb/tests/tools/nemesis/library/disk.py` |
+| T7 | Machines with real SATA and NVMe devices, with and without FUA if possible, whose power can be cut | For L7 to L14. None was available for this document |
 
 - The mock PDisk used by most of `ut_blobstorage` does not exercise this feature. Relevant tests need the real PDisk, as in `pdisk_subsystem_ut.cpp`. The exception is I15: existing tests such as `huge_space_admission.cpp` already refuse reservations there.
 - Test directories must support `O_DIRECT`. ramfs does not; tmpfs does on the kernel used here **[exp]**, but not on older kernels **[kernel]**. A test on an unsuitable filesystem must fail with a clear message, not hang (P0.1).
 
 ## 2. Test cases
 
-All cases are required for v1. "P" is the phase that delivers the test.
+All cases are required for v1. "P" is the phase that delivers the test. The only exceptions are the comparisons L7 and L8, and L14 for `O_DSYNC`. They need the devices of T7. Without them, v1 ships with `O_SYNC` and without zero fill, and Q12 and Q13 stay open.
 
 Short paths: `pdisk/`, `vdisk/`, `nodewarden/` and all `ut_*` directories are in `ydb/core/blobstorage/`, `synclog/` is in `vdisk/`, `pdisk_io/` is in `ydb/library/`, and `bscontroller/` is in `ydb/core/mind/`.
 
@@ -1255,21 +1429,24 @@ New files in `ydb/library/pdisk_io/ut` and `ydb/core/blobstorage/pdisk/ut`.
 
 | ID | Test | Expected result | P |
 |---|---|---|---|
-| U1 | Address translation at every file boundary, in both modes, with one and with three system chunks | Correct file and offset. A request that crosses a chunk boundary inside `system`, `metadata` or `log` works. A request that leaves its file or its data chunk is rejected | 1 |
-| U2 | Descriptor cache at its limit with I/O in flight; detach with I/O in flight | No descriptor closed while in use; `onClosed` is called once, after the last request | 1, 3 |
+| U1 | Address translation at every file boundary, in all modes, with one and with three system chunks | Correct file and offset. A request that crosses a chunk boundary inside `system`, `metadata` or `log` works. A request that leaves its file or its data chunk is rejected | 1 |
+| U2 | Limit of open files reached with I/O in flight; detach with I/O in flight; requests for closed files, whose `open` is delayed, mixed with requests for open files and flushes | No file closed while in use; `onClosed` is called once, after the last request. Requests of one chunk keep their order. Flushes and requests for open files do not wait for the `open`. `Submit()` makes no filesystem call | 1, 3 |
 | U3 | Layout record: write, read, re-encrypt, one or two damaged replicas, unknown version, flag without record | Recovered or clearly rejected; never reformatted | 1 |
 | U4 | Format record of a block-device PDisk before and after the change | Same size and layout | 1 |
-| U5 | Every errno from every call, including `Setup()` and opening a file in `Submit()` | Reaction as in specification section 12.2; never an abort or an endless loop | 0, 1 |
+| U5 | Every errno from every call, including `Setup()` and opening a file for a waiting request | Reaction as in specification section 12.2; never an abort or an endless loop | 0, 1 |
 | U6 | Log and data lists | No chunk ever moves between them | 2 |
-| U7 | Log pool of 8 to 64 chunks at all fill levels (`TColorLimitsTest`, `TChunkTrackerTest`), with and without static VDisks | Colours match Appendix C; the static part is always available to static VDisks | 2 |
-| U8 | Creation fails at each step | No leftover file, space returned to the broker, next attempt after a pause | 3, 4 |
-| U9 | Runtime pool limit: shrink to the current use, grow, with static and dynamic owners, also while reservations wait | Pool never below use; colours, headroom, static reserve and colour-border occupancy equal those of a fresh tracker with the same limit. Waiting requests that do not fit the new limit are refused before it is set; the free count never becomes negative | 4 |
-| U10 | Broker with 1 to 8 PDisks: weights, limits below and above current use, directory quotas, inodes, reserve, files being created. Also: reserve larger than the free space, fewer than 1,024 inodes, `physical_limit` below the fixed files; `statvfs` fails on the mount point or on one directory | The sum of growth never exceeds `A`; no PDisk above its `cap`; the share of a capped PDisk goes to the others; no change of the pool while a file is created. In the extreme cases, growth is 0 and never a huge number; without the mount point, the largest value of the readable directories is used | 4 |
+| U7 | Log pool of 8 to 64 chunks at all fill levels (`TColorLimitsTest`, `TChunkTrackerTest`), with and without static VDisks | Colours match Appendix C. When ordinary log writes of dynamic VDisks are refused, one of a static VDisk still gets a chunk | 2 |
+| U8 | Creation fails at each step, for one file of a batch and for the directory sync | No leftover file, space returned to the broker, next attempt after a pause. The other files of the batch become READY, unless the directory sync failed | 3, 4 |
+| U9 | Runtime pool limit: shrink to the current use, grow, with static and dynamic owners, also while reservations wait. Include shrinks after which a waiting request keeps enough chunks for the table of specification section 6.2, but falls to or below a colour boundary, its personal quota or the static reserve of another owner | Pool never below use, and the free count never negative. After every change, colours, headroom, static reserve and colour-border occupancy equal those of a fresh tracker with the same limit, the same chunks and the reservations that were kept. A growing pool refuses nothing | 4 |
+| U10 | Broker with 1 to 8 PDisks: chunk sizes of 16, 32 and 64 MiB mixed, weights, limits below and above current use, directory quotas, inodes, reserve, batches being created. Also: reserve larger than the free space, fewer than 1,024 inodes, `physical_limit` below the fixed files; `statvfs` fails on the mount point or on one directory | The sum of growth never exceeds `A_bytes` in bytes or `A_files` in files; no PDisk above its `cap`; the share of a capped PDisk goes to the others; no change of the pool while a batch is created. In the extreme cases, growth is 0 and never a huge number; without the mount point, the largest value of the readable directories is used | 4 |
 | U11 | Reconciliation table, one test per row, normal, read-only and shred build | Action as in specification section 6.6; nothing changes in read-only mode; in a shred build, free files are overwritten before they are deleted | 3 |
 | U12 | Quota calculator | Reproduces the examples in specification section 10.3, with R = 3 and R = 6 | 6 |
-| U13 | `Reset()` with 0 to `L` used log chunks, 0 to 20 READY chunks and no growth; the same log test with block-device settings | Always succeeds; the use of both log parts adds up, and user chunks are counted once | 0, 2 |
-| U14 | Reservation queue under random load, pool changes, timeouts, owner removal (Appendix B.11 as a starting point) | One answer per request; no grant below its limit; no overtaking inside a class; the charge returns to zero | 3 |
+| U13 | `Reset()` with 0 to `L` used log chunks, 0 to 20 READY chunks and no growth; the same log test with block-device settings | Always succeeds; the use of both log parts and of the restart reserve adds up, the log colours are those from before the restart, and user chunks are counted once. This test does not replace I18 | 0, 2 |
+| U14 | Reservation queue under random load, pool changes, timeouts, owner removal (Appendix B.11 as a starting point). The pool changes include shrinks that leave a waiting user write at or below PRE_ORANGE | One answer per request; no grant below its limit; after a shrink, every request that still waits passes the admission check behind the ones ahead of it; no overtaking inside a class; the charge returns to zero | 3, 4 |
 | U15 | Pool damping: free space moves by 1 chunk back and forth, or falls and rises slowly | No change for the first; bounded number of changes for the second | 4 |
+| U16 | A waiting reservation is checked again after a shrink, one case each for the colour of the pool against `RefuseAtColor`, personal quota, static reserve and headroom (Appendix B.14). First case: pool of 768 chunks, 491 in use, 13 READY, one ordinary user write for 1 chunk waits, pool shrinks to 510 | Refused with `OUT_OF_SPACE`, and its charge is returned. In the first case 19 chunks are free afterwards, and PRE_ORANGE starts at 25 | 4 |
+| U17 | The `fsync` of a chunk file and the `fsync` of the directory fail with `EROFS`, `EINVAL`, `EIO`, `ENOSPC` and `EDQUOT`, one at a time; the other call succeeds | The chunk does not become READY and is not handed out. `ENOSPC` and `EDQUOT`: file deleted, growth 0, no device error. The others: PDisk error state, no second `fsync` | 3 |
+| U18 | Log pool of 8 to 64 chunks, and 200 + 70 as on a block device: random log records, flushes, cuts and restarts at every sector position (Appendix B.13 as a starting point) | `LogFlush()` always gets its chunk; log writes never exceed the highest occupancy of specification section 7.1; one restart takes at most one chunk; freed chunks refill the restart reserve first; a restart does not change the colours | 0, 2 |
 
 ### 2.2 PDisk and VDisk integration
 
@@ -1281,7 +1458,7 @@ New files in `ydb/library/pdisk_io/ut` and `ydb/core/blobstorage/pdisk/ut`.
 | I4 | Implicit allocation with 4 and with 3 READY chunks left and no growth | Succeeds with 4. With 3: `OUT_OF_SPACE`; the sync log continues | `synclog/ut_real_pdisk` | 3 |
 | I5 | Chunk deleted while reads are in flight | Reads finish; file deleted afterwards | `pdisk/ut` | 3 |
 | I6 | VDisk compaction, huge blobs, replication | Same results as on a file-backed PDisk | `ut_vdisk`, `ut_vdisk_io` | 3 |
-| I7 | Metadata before, during and after formatting, also when formatting changes the size of `metadata` | Never lost beyond today's guarantees | `pdisk/ut` | 1 |
+| I7 | Metadata before, during and after formatting: with a `metadata_size` smaller and larger than `unformatted`, with a record that does not fit, and with a crash or a failed write at every step of the format | Never lost. After each case, one complete copy can be read, the old one or the new one | `pdisk/ut` | 1 |
 | I8 | Shred build: `ShredPDisk` suite, with a full READY pool, dirty log chunks, and a crash before WIPING, during each of its passes, and before and after the deletion | Dirty READY and log chunks are overwritten in place. Both passes are on disk before a file is deleted. After a crash, a leftover file is wiped from the beginning or stays READY and dirty; it is never just deleted. Shredding always finishes | `ShredPDisk` | 3 |
 | I9 | Write bursts with 1, 2, 4 and 8 VDisks and the default log pool | No log write is refused; log colour returns to GREEN | `ut_vdisk` with a real PDisk | 2 |
 | I10 | Key rotation of a formatted FileSet with data | Layout record and data intact | `pdisk/ut` | 1 |
@@ -1290,8 +1467,10 @@ New files in `ydb/library/pdisk_io/ut` and `ydb/core/blobstorage/pdisk/ut`.
 | I13 | Compactions wait in the arbiter while the pool shrinks and grows | No compaction is granted space that does not exist; waiting ones start after growth | `pdisk/ut` | 4 |
 | I14 | `TestChunkLock`, `ChunkLockIsAllOrNothing` on FileSet, for an owner and for the log | Owner locks take READY chunks and never wait; log locks take log chunks | `pdisk/ut` | 3 |
 | I15 | Reservation refused during replication, full synchronization and for the chunk keeper; space returns | VDisk stays READY, no busy loop, work continues | `ut_blobstorage` with the mock PDisk | 0 |
-| I16 | Static VDisk created and removed on a running PDisk under log pressure | It can use the static part at once | `pdisk/ut` | 2 |
+| I16 | Static VDisk created and removed on a running PDisk under log pressure, while ordinary log writes of dynamic VDisks are refused | Its ordinary log writes can use the static part at once | `pdisk/ut` | 2 |
 | I17 | Filesystem full: take one chunk at a time as user write, recovery, compaction and sync log, with the control `SystemReserveChunks` at 0 (default), 3 and 10 | With 0 and 3: 13, 8, 3 and 3 chunks are left. With 10: 15, 15, 3 and 3 | `pdisk/ut` | 4 |
+| I18 | Fill the log to the highest occupancy of specification section 7.1 (14 of 17 chunks), then restart. Recovered positions: at the margin; in the last usable sector; at the end of the chunk, with the reference to the next chunk lost; at the beginning of a new chunk. Then 2,000 restarts in a row, and once more with VDisks that write after every restart | Every start succeeds and takes at most one chunk. Afterwards the VDisks can write the records that let the log be cut, the reserve is refilled, and the colour returns to GREEN. The same with block-device settings | `pdisk/ut` | 0, 2 |
+| I19 | Power loss after every filesystem call and every device write of the first format; a failed metadata write; a metadata record larger than half of the slots | The previous metadata is still readable, or the new copy is complete. If the record does not fit, the directory is byte for byte unchanged. No final format record after a failed write. The next start formats successfully with the same metadata | `pdisk/ut` (T2) | 1 |
 
 ### 2.3 Functional tests
 
@@ -1301,12 +1480,12 @@ New file `ydb/tests/functional/blobstorage/test_fileset_pdisk.py` unless noted.
 |---|---|---|---|
 | F1 | Bootstrap with configuration V1 and V2 from prepared directories | Database usable | 5 |
 | F2 | Directory not prepared, missing, with a wrong owner, with symbolic links instead of files, on an unsupported filesystem, or without `O_DIRECT` | Clear error within seconds, nothing formatted, other PDisks run | 5 |
-| F3 | `obliterate`, `format`, `info` on empty, foreign, formatted, half-obliterated and running directories, and on one with `lost+found` | Refused where it would destroy foreign or live data. Otherwise old files are gone, and the space is free | 1 |
+| F3 | `obliterate`, `format`, `info` on empty, foreign, prepared, half-formatted, formatted, half-obliterated and running directories, and on one with `lost+found` | Refused where it would destroy foreign or live data. Otherwise old files are gone, and the space is free. A half-obliterated directory is an open error until the command is repeated | 1 |
 | F4 | Rolling restart under load | No errors beyond a normal restart | 5 |
 | F5 | Move a VDisk between block-device and FileSet PDisks, both ways | Data intact | 5 |
 | F6 | PDisk lost; replace and replicate (`test_self_heal.py`) | Redundancy restored | 5 |
 | F7 | Copy a stopped PDisk with the recommended and with the default `cp` options, then start it | Works; lost reservations are repaired | 7 |
-| F8 | Metadata commands of the CLI on a directory (`ydb/tests/functional/config/test_pdisk_metadata_cli.py`) | Same result as for a file | 5 |
+| F8 | Metadata commands of the CLI on a prepared and on a formatted directory (`ydb/tests/functional/config/test_pdisk_metadata_cli.py`). Also the procedure of specification section 11.4 on a cluster with one node: read, `obliterate`, write, start | Same result as for a file. The cluster starts with its old configuration | 5 |
 | F9 | Flag off: existing FileSet, prepared directory, metadata access. Then turn the flag on and restart the PDisk | The first opens with a warning, the second is not formatted and reports the reason, the third works. After the restart, the second is formatted | 5 |
 
 ### 2.4 Failure injection
@@ -1316,8 +1495,8 @@ New file `ydb/tests/functional/blobstorage/test_fileset_pdisk.py` unless noted.
 | X1 | `EIO` on read, write, `fsync`, delete | PDisk error state; other PDisks unaffected | `TPDiskFailureInjection` | 3 |
 | X2 | Filesystem remounted read-only | PDisk error state, reason visible | T3 | 7 |
 | X3 | Chunk file, `system`, `metadata` or `log` deleted or truncated while stopped; or a chunk file replaced by that of another chunk | Deleted or truncated: explicit error at start, no repair with empty data. Replaced: hash errors on read, handled like damaged sectors | `pdisk/ut` | 3 |
-| X4 | Chunk file deleted while running: open, and not in the descriptor cache | Open: the periodic check finds it. Not open: the next request finds it. PDisk error state with the file name; group keeps serving | `pdisk/ut`, functional | 3, 7 |
-| X5 | Descriptor limit reached for less and for more than 1 s | Slower, no failure; then PDisk error state, no abort | T2 | 3 |
+| X4 | Chunk file deleted while running: open, and closed because of a low limit of open files | Open: the periodic check finds it. Not open: the next request finds it. PDisk error state with the file name; group keeps serving | `pdisk/ut`, functional | 3, 7 |
+| X5 | Descriptor limit of the process reached for less and for more than 5 s | Only requests for closed files wait, log writes go on, no failure; then PDisk error state, no abort | T2 | 3 |
 | X6 | Filesystem frozen for 30 s and for 90 s | 30 s: recovers. 90 s: device error, recovers after PDisk restart | T3 | 7 |
 | X7 | Underlying device removed | All PDisks on it fail; group within its failure model keeps serving | T3 | 7 |
 | X8 | Device fails while deletions wait for their last request | PDisk stops cleanly; the next start handles the files | `pdisk/ut` | 3 |
@@ -1352,6 +1531,7 @@ S1 to S4 run twice: with the test double in `pdisk/ut`, and as a functional test
 | M6 | Two `ydbd` processes on one filesystem with limits set | No data loss; warnings appear in time | Functional, T3 | 7 |
 | M7 | XFS project quota on the directory of one of two PDisks | This PDisk grows to its quota (`SpaceLimitedBy` = directory quota); the other one can use the rest of the filesystem | T2, T3 | 4, 7 |
 | M8 | `physical_limit` on one of two PDisks, also lowered below its current use | Limited PDisk stops growing and loses nothing; the other one receives the rest | `pdisk/ut` | 4 |
+| M9 | Two PDisks with chunks of 16 and 32 MiB on one filesystem grow at the same time to exhaustion; then both restart in either order | Both start. At every moment both are promised the same growth in bytes, apart from rounding by less than one chunk. The sum of the promises in bytes never exceeds the budget; no write to an owned chunk fails with `ENOSPC` | `pdisk/ut` | 4 |
 
 ### 2.7 Quotas
 
@@ -1369,24 +1549,41 @@ S1 to S4 run twice: with the test double in `pdisk/ut`, and as a functional test
 | ID | Test | Expected result | Where | P |
 |---|---|---|---|---|
 | DR1 | Kill the process at random points under load | `TPDiskFIT` checks pass | `ut_pdiskfit` | 1, 3 |
-| DR2 | Simulated power loss after every single filesystem call during creation, deletion, WIPING, `obliterate` and formatting | Committed chunks intact; unused files removed; interrupted format restarts; a disk that reads as formatted has all its files; in a shred build, every deleted dirty file was wiped first | T2 | 1, 3 |
-| DR3 | Power loss on real ext4 and XFS, for example with `dm-log-writes` or a VM reset | As DR2 | T3, separate job | 7 |
-| DR4 | Restart with thousands of chunk files | Startup time reported, including the check of all files, and compared with a file-backed PDisk | `pdisk/ut` | 3 |
+| DR2 | Simulated power loss after every single filesystem call during creation of a batch, deletion, WIPING, `obliterate` and formatting | Committed chunks intact; no chunk was handed out whose file or directory entry is not durable; unused files removed; interrupted format restarts with the previous metadata still readable; a disk that reads as formatted has all its files; in a shred build, every deleted dirty file was wiped first | T2 | 1, 3 |
+| DR3 | Power loss on real ext4 and XFS, for example with `dm-log-writes` or a VM reset. L14 repeats it on real devices for each sync mode | As DR2 | T3, separate job | 7 |
+| DR4 | Restart with thousands of chunk files | Startup time reported, including the check and opening of all files, and compared with a file-backed PDisk (Q15) | `pdisk/ut` | 3 |
 | DR5 | Damaged `system`, `log` and `metadata` sectors | Same result as on a block device (`TYardTestRestore`) | `pdisk/ut` | 2 |
 | DR6 | Lost reservation and shared extents after a reflink copy, in chunk files and in the fixed files | Repaired at startup | T3 | 3 |
 
-### 2.9 Performance smoke tests
+### 2.9 Performance tests
 
-Goal: show that a low load works well and that nothing is grossly wrong. Baseline: today's file-backed PDisk on the same filesystem. The limits are starting points, to be fixed after the first runs.
+**Smoke tests.** Goal: show that a low load works well and that nothing is grossly wrong. Baseline: today's file-backed PDisk on the same filesystem. The limits are starting points, to be fixed after the first runs.
 
 | ID | Test | Limit |
 |---|---|---|
-| L1 | PDisk log load, one writer (`PDiskLogLoad`) | p99 at most 1.3 × baseline |
+| L1 | PDisk log load, one writer (`PDiskLogLoad`). Also report the log records, device writes and flushes per log batch | p99 at most 1.3 × baseline |
 | L2 | PDisk chunk write and read (`PDiskWriteLoad`, `PDiskReadLoad`) | Throughput at least 0.8 × baseline |
 | L3 | `ydb workload kv`, low rate, 1 hour | p99 at most 1.3 × baseline; no reservation waits longer than 100 ms |
 | L4 | Burst of new chunks after idle time | No timeouts; READY pool refills |
 | L5 | Idle cluster | No measurable write activity from `TFileSetOps` or BSC metrics |
 | L6 | L1 to L3 on a filesystem that is 90 % full and fragmented | Reported, no limit |
+
+**Comparisons and loads that decide open questions.** They run on real SATA and NVMe devices (T7). L7, L8 and L9 run first in phase 0 with a stand-alone program (P0.11) and then in phase 7 with a FileSet. The others run in phase 7.
+
+| ID | Test | Limit or decision |
+|---|---|---|
+| L7 | `O_SYNC` against `O_DSYNC`: writes of 4 KiB, 64 KiB, 256 KiB and 1 MiB at queue depths 1, 4 and 16, into files that were written before and into files that were only allocated. Record whether the device supports FUA | Q12. `O_DSYNC` becomes the default only if it improves p99 at low load on at least one kind of device, makes it worse on none, and L14 passes |
+| L8 | First writes into a new chunk with the three values of `chunk_prepare`: `fallocate` only, zero fill before READY, zero fill when idle. Also L3 with each of them | Q13. Report the latency of the first writes and the extra bytes written per GiB of user data. The default changes only if the gain is worth these writes on a small SSD |
+| L9 | Creation in batches of 1, 4, 8 and 16 files, with the syncs one after another and overlapping, while a log writer runs | Q14. Report the time until READY, the waiting time of reservations, and p99 of the log writes |
+| L10 | A limit of 16 open files with several hundred chunks in use: random chunk reads and writes together with log writes | p99 of the log writes within the limit of L1. Report the waiting time for an `open` (Q15) |
+| L11 | Three PDisks write at the same time on one filesystem; one of them creates chunks | Reported per PDisk and compared with one PDisk |
+| L12 | L1 and L2 while the periodic file check and `FIEMAP` run over all files | p99 within the limits of L1 and L2; otherwise the check has to run more slowly |
+| L13 | Idle cluster for 1 hour, with 4,096 open files per PDisk | CPU, memory and device writes reported and compared with file-backed PDisks (Q15) |
+| L14 | Power cut under load for each sync mode that `sync_mode` allows, also right after chunks were created | No acknowledged write is lost, no committed chunk is damaged. For `O_SYNC` the test is required for v1; without a device of T7, DR3 takes its place. For `O_DSYNC` it is required before that mode can become the default |
+
+**Matrix for L7 to L11:** ext4 and XFS; filesystem filled to about 20 %, 90 % and 98 %; one PDisk and three PDisks. At 98 % the default reserve of 5 % stops growth, so the test lowers `filesystem_reserve` or uses existing chunks. Report p50, p95, p99 and p99.9, CPU time per operation, device writes, flushes, and the waiting time of reservations. For the target deployment, p99 at low load matters more than peak throughput.
+
+If the devices are not available, L7 and L8 stay open, and v1 keeps `O_SYNC` and `fallocate` without zero fill (specification section 16.1).
 
 ### 2.10 Regression of the block-device PDisk
 
@@ -1410,21 +1607,22 @@ Goal: show that a low load works well and that nothing is grossly wrong. Baselin
 
 | Requirement | Tests |
 |---|---|
-| R1 Files on demand | U1, U2, I2, I5, S9, DR2 |
-| R2 Separate service areas | U3, U6, U7, U13, I7, I9, I12, I16, S6, DR5 |
-| R3 Shared filesystem | U9, U10, U15, I13, M1–M8 |
-| R4 Full filesystem | U5, U8, U14, I4, I15, I17, S1–S8 |
-| R5 No lost writes | I3, X1, X2, X5–X8, DR1–DR3, S8, N1, N2 |
+| R1 Files on demand | U1, U2, U8, I2, I5, S9, DR2 |
+| R2 Separate service areas | U3, U6, U7, U13, U18, I7, I9, I12, I16, I18, I19, S6, DR5 |
+| R3 Shared filesystem | U9, U10, U15, I13, M1–M9 |
+| R4 Full filesystem | U5, U8, U14, U16, I4, I15, I17, S1–S8 |
+| R5 No lost writes | U17, I3, I19, X1, X2, X5–X8, DR1–DR3, S8, L14, N1, N2 |
 | R6 Explicit detection | U11, F7, S10, X3, X4, X9, DR4, DR6 |
 | R7 Consumers | I1, I6, I14, I15, F4–F6, F8 |
-| R8 Block devices unchanged | U4, U13, B1–B6 |
+| R8 Block devices unchanged | U4, U13, U18, I18, B1–B6 |
 | R9 Quotas | U12, QT1–QT6 |
 | R10 Observability | S1, S7, M2, M7, QT5 |
 | R11 Security | F2, I8, I10 |
 | R12 Configuration | F1–F3, F9 |
 | R13 Growth | S9 |
 | Read-only mode (specification section 6.6) | U11, I11 |
-| Target load (specification section 2.1) | L1–L6 |
+| Target load (specification section 2.1) | L1–L6, L10–L13 |
+| Performance questions Q12 to Q15 | L7–L10, L13, L14, DR4 |
 
 ## 4. Running the tests
 
@@ -1457,6 +1655,7 @@ Goal: show that a low load works well and that nothing is grossly wrong. Baselin
 - N1 and N2 finish without manual intervention.
 - Block-device regression shows no functional change except the items of specification section 15.2.
 - Every limit marked as a starting point has been confirmed or replaced.
+- Each of Q12 to Q15 is answered by its measurement, or its safe default is kept and the question stays open. No default changes without the measurement.
 - An engineer who did not work on the feature can deploy a cluster and handle a full filesystem using only the documentation.
 
 ---
@@ -1481,14 +1680,28 @@ Paths are relative to the repository root. `pdisk/` stands for `ydb/core/blobsto
 | Open flags, `flock`, trim, missing `ENOSPC` case, `TryAgain` without `O_DIRECT` | `ydb/library/pdisk_io/aio_linux.cpp` (`TAsyncIoContextLibaio`) |
 | io_uring class maps `ENOSPC`, but is never created | `ydb/library/pdisk_io/aio_linux.cpp` (`TAsyncIoContextLiburing`, `CreateAsyncIoContextReal`) |
 | I/O context is private; `Setup()` loop and abort; when requests are destroyed; submit thread | `pdisk/blobstorage_pdisk_blockdevice_async.cpp` (`TRealBlockDevice::Initialize`, `TSharedCallback::Exec`, `FreeOperation`, `TSubmitThread`) |
+| `Sync` means `O_SYNC` on Linux; sync helpers that report `EROFS` and `EINVAL` as success | `util/system/file.cpp` (constructor of `TFileHandle`, `Flush`, `FlushData`, `FlushCache`) |
+| `FlushAsync` is a read of zero bytes and waits for all earlier operations | `pdisk/blobstorage_pdisk_blockdevice_async.cpp` (`FlushAsync`, `TSharedCallback::Exec`), `pdisk/blobstorage_pdisk_util_flightcontrol.cpp` |
+| One submit thread; the PDisk thread waits behind it; operations are numbered when they are submitted | `pdisk/blobstorage_pdisk_blockdevice_async.cpp` (`TSubmitThreadBase::Schedule`, `TSubmitThread::Submit`) |
+| Operations are counted per chunk when a request is accepted | `pdisk/blobstorage_pdisk_impl.cpp` (`PreprocessRequest`, `OperationsInProgress`) |
 | Directories rejected | `ydb/library/pdisk_io/file_params_linux.cpp` (`DetectFileParameters`) |
 | Metadata chunks from the end of the disk; metadata before formatting; direct size lookup | `pdisk/blobstorage_pdisk_impl_metadata.cpp` (`InitFormattedMetadata`, `HandleNextWriteMetadata`) |
+| Metadata can get lost while formatting: position and key in the format area, ignored result, no error from `PwriteSync()` | `pdisk/blobstorage_pdisk_data.h` (`TMetadataFormatSector`), `pdisk/blobstorage_pdisk_impl.cpp` (`WriteDiskFormat`), `pdisk/blobstorage_pdisk_impl_metadata.cpp` (`WriteMetadataSync`, `CheckMetadataFormatSector`), `pdisk/blobstorage_pdisk_completion_impl.h` (`TCompletionSignal`) |
+| No format with unreadable metadata; metadata access in the error state | `pdisk/blobstorage_pdisk_actor.cpp` (handler of `TEvPDiskMetadataLoaded`, `InitError`) |
+| Quorum of distconf and of its static groups | `ydb/core/blobstorage/nodewarden/distconf_quorum.cpp` (`HasConfigQuorum`, `TDiskQuorumLayout::HasQuorum`, `HasStorageQuorum`), `ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.cpp` (`CheckGeometryFailModelForGroupDomains`), `ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_quorum_mirror3dc.cpp` (`CheckMirror3dcFailModelForGroupDomains`) |
+| Reading and writing metadata from the command line | `ydb/core/driver_lib/cli_utils/cli_cmds_disk.cpp` (`TClientCommandDiskMetadataRead`, `TClientCommandDiskMetadataWrite`) |
 | SysLog requests that cross a chunk boundary | `pdisk/blobstorage_pdisk_syslogreader.cpp` (`TSysLogReader::Start`), `pdisk/blobstorage_pdisk_tools.cpp` (`ReadPDiskFormatInfo`), `pdisk/blobstorage_pdisk_writer.h` (`TBufferedWriter`) |
 | Reservation, implicit allocation, release | `pdisk/blobstorage_pdisk_impl.cpp` (`AllocateChunkForOwner`, `ChunkReserve`, `ReturnChunkToFreeList`, `ForceDeleteChunk`, `ReleaseUncommittedChunks`) |
 | Deletion after the durable record | `pdisk/blobstorage_pdisk_impl_log.cpp` (`OnLogCommitDone`, `DeleteChunk`) |
 | Log allocation and its limits | `pdisk/blobstorage_pdisk_impl_log.cpp` (`InitializeKeeperLogParams`, `AllocateLogChunks`) |
 | Startup order and `ChunkQuotaError` | `pdisk/blobstorage_pdisk_impl_log.cpp` (`ProcessReadLogResult`) |
 | Log cut threshold | `pdisk/blobstorage_pdisk_impl.cpp` (`AskVDisksToCutLogs`) |
+| Log chunk needed by a start; when it is refused | `pdisk/blobstorage_pdisk_impl_log.cpp` (`InitCommonLogger`, `LogNonceJump`, `PreallocateLogChunks`, `AllocateLogChunks`), `pdisk/blobstorage_pdisk_impl.cpp` (`UsableSectorsPerLogChunk`) |
+| Recovered log position: first bad sector, or the end of the chunk if the reference to the next one is not valid | `pdisk/blobstorage_pdisk_logreader.cpp` (`TLogReader::Exec`, `UpdateLastGoodToWritePosition`, `ProcessNextChunkReference`) |
+| The writer needs the next chunk before it finishes the last usable sector | `pdisk/blobstorage_pdisk_writer.h` (`NextSector`, `SwitchToNewChunk`) |
+| Abort in the flush if no log chunk is left | `pdisk/blobstorage_pdisk_impl_log.cpp` (`LogFlush`) |
+| Log batches; one write per buffer; buffer sizes | `pdisk/blobstorage_pdisk_impl_log.cpp` (`ProcessLogWriteQueue`, `ProcessLogWriteBatch`), `pdisk/blobstorage_pdisk_writer.cpp` (`TBufferedWriter`), `pdisk/blobstorage_pdisk_config.h` (`BufferPoolBufferSizeBytes`) |
+| Checks of an allocation; what the colour and the headroom include | `pdisk/blobstorage_pdisk_impl.cpp` (`AllocateChunkForOwner`), `pdisk/blobstorage_pdisk_chunk_tracker.h` (`EstimateAllocationColor`, `EstimateSpaceColor`, `GetAllocationHeadroom`, `GetStaticReserveFloor`) |
 | Pools, colours, runtime resizing, static-group log part, `OwnerSystemReserve` of 5, `ColorBorderOccupancy` | `pdisk/blobstorage_pdisk_chunk_tracker.h` (`Reset`, `RecomputeCommonStaticLog`, `RecomputeStaticReserve`, `SetTotal`), `pdisk/blobstorage_pdisk_quota_record.h` |
 | Percentages and minimum chunk counts of the colours | `pdisk/blobstorage_pdisk_color_limits.h` (`MakeChunkLimits`, `MakeLogLimits`) |
 | Quota checks require more free chunks than the boundary | `pdisk/blobstorage_pdisk_quota_record.h` (`TryAllocate`, `EstimateSpaceColor`, `GetHeadroomBelow`) |
@@ -1519,7 +1732,7 @@ Paths are relative to the repository root. `pdisk/` stands for `ydb/core/blobsto
 | Database quotas | `ydb/public/api/protos/ydb_cms.proto`, `ydb/core/tx/schemeshard/schemeshard_info_types.cpp` (`CheckDiskSpaceQuotas`) |
 | Health-check thresholds | `ydb/core/health_check/health_check.cpp` (`FillPDiskStatus`) |
 | Good and bad PDisk states | `ydb/core/cms/sentinel.cpp` (`IsGoodState`) |
-| User and descriptor limit in units | `ydb/deploy/systemd_services/ydbd-storage.service` |
+| User, descriptor limit and restart policy in units | `ydb/deploy/systemd_services/ydbd-storage.service` |
 | Overhead of 2; redundancy factor 3, and 6 for long outages | `ydb/docs/en/core/devops/concepts/capacity-planning.md` |
 | Minimum disk size | `ydb/docs/en/core/_includes/storage-device-requirements.md` |
 | `disk` group in the deployment guide | `ydb/docs/en/core/devops/deployment-options/manual/initial-deployment/deployment-preparation.md` |
@@ -1546,7 +1759,9 @@ All places outside tests and load generators that reserve chunks, with the defau
 
 # Appendix B. Experiments
 
-Environment: a virtual machine with Linux 6.12, coreutils 9.4, ext4 and XFS on 1 GiB loopback images. `ydbd` was the official release 25.2.1.26, one node, erasure `none`, a 64 GiB sparse PDisk file.
+Environment: a virtual machine with Linux 6.12, coreutils 9.4, ext4 and XFS on 1 GiB loopback images. The machine has no SATA or NVMe device; neither its virtual disks nor the loop devices report FUA support (`queue/fua` is 0). `ydbd` was the official release 25.2.1.26, one node, erasure `none`, a 64 GiB sparse PDisk file.
+
+B.1 to B.12 were made for revisions 1 to 3. For revision 4, the model in B.11 was extended and run again, and B.13 to B.16 are new. No experiment here gives latencies. The programs behind B.8, B.9, B.11, B.13 and B.14 are not part of the repository; the text describes the rules that they implement.
 
 **B.1 Footprint and return of space.** `ydb workload kv`, chunk counts from PDisk counters. Results are in section 3.8 of the specification. Physical chunk size was 34 MiB. After the table was dropped and its chunks were freed, the PDisk file still had 4,202,496 KiB allocated, compared with 4,200,236 KiB before.
 
@@ -1569,7 +1784,7 @@ Two restarts on the full filesystem ended the same way.
 | XFS | Allocated, never written | 2.0 | 5.5 | 2.0 |
 | XFS | Already written | 2.0 | 4.0 | 1.0 |
 
-Values are per write, with `O_SYNC`. `O_DSYNC` gave the same counts within 0.1. Real devices with FUA support may differ.
+Values are per write, with `O_SYNC`. `O_DSYNC` gave the same counts within 0.1. These are counts, not latencies. The loop devices have no FUA, so the case in which the two modes should differ could not occur (section 5.8).
 
 **B.4 Space reservation.**
 
@@ -1595,7 +1810,7 @@ Values are per write, with `O_SYNC`. `O_DSYNC` gave the same counts within 0.1. 
 
 ext4 project quotas could not be tested, because mounting with them failed on this kernel.
 
-**B.7 Creating and deleting files.** Creating, allocating and syncing one 8 MiB file cost 1 to 2 device writes and 2 flushes. Deleting 64 files with one directory sync cost 1 to 2 device writes in total. A directory `fsync` right after the `fsync` of a new file caused no further writes on either filesystem.
+**B.7 Creating and deleting files.** Creating, allocating and syncing one 8 MiB file cost 1 to 2 device writes and 2 flushes. Deleting 64 files with one directory sync cost 1 to 2 device writes in total. A directory `fsync` right after the `fsync` of a new file caused no further writes on either filesystem. Batches of new files are in B.15.
 
 **B.8 Quota tracker at start.** A stand-alone program with the original `TChunkTracker`, `TQuotaRecord` and `TColorLimits` headers of this commit and small stubs for the rest. `Reset()` was called as in `ProcessReadLogResult`, with normal and then with extended log limits. Largest number of used log chunks, with a separate log and a static owner:
 
@@ -1609,6 +1824,7 @@ ext4 project quotas could not be tested, because mounting with them failed on th
 - Beyond the last column, `Reset()` fails with "Error InitialAllocate with SeparateCommonLog", which the PDisk reports as `ChunkQuotaError`.
 - `ProcessReadLogResult` tries `Reset()` with normal log limits first, and then with extended ones on the same object. With the default limits, the second attempt was needed from 180 log chunks on. It then showed twice the used chunks in the shared pool: 2,000 instead of 1,000. With 3,895 or more of 7,789 pool chunks in use, it failed.
 - A static owner added after `Reset()` got no static log part.
+- Pools with a static part of 3 chunks, and what remains for a restart, are in B.13.
 - With `S + L + M + used + READY` chunks in total and the `OwnerSystemReserve` record of 5, `Reset()` failed with 0 and 3 READY chunks and worked with 4. With a pool of exactly used + READY, it worked for every number of READY chunks from 0 to 20, as long as no second attempt was needed.
 
 **B.9 Pool shrinks because other software fills the filesystem.** The same program with the checks of `AllocateChunkForOwner` and a prototype of the resizing in section 8.2. 366 chunks shrink to 10 in use + 22 READY. READY chunks taken in this order, one at a time:
@@ -1636,14 +1852,21 @@ Shrinking the tracker from 366 to 116 and growing it back restored all limits, t
 
 **B.10 No `O_DIRECT`.** `ydbd admin blobstorage disk info` on a file on ramfs used 100 % of a CPU until it was killed. On ext4 the same command returned in 0.15 s. tmpfs on this kernel supports `O_DIRECT`.
 
-**B.11 Model of the broker and the reservation queue.** A Python program of about 150 lines that implements sections 6.2, 6.4, 8.1 and 8.2 with random file-creation times. It was repeated for revision 3 with the limits 13, 8 and 3. Seven fixed scenarios (three equal PDisks; one busy PDisk; other software fills and frees the filesystem; a directory quota; no inodes; an oscillating neighbour; `physical_limit`) and 300 random ones with 1 to 8 VDisks per PDisk. In every step it checked that:
+**B.11 Model of the broker and the reservation queue.** A Python program of about 150 lines that implements sections 6.2, 6.3, 6.4, 8.1 and 8.2 with random durations of the creation batches. For revision 4 it was extended by the check of section 8.2 after a shrink, budgets in bytes and files, different chunk sizes and creation in batches, and all scenarios were run again. Eight fixed scenarios (three equal PDisks; one busy PDisk; other software fills and frees the filesystem; a directory quota; no inodes; an oscillating neighbour; `physical_limit`; chunks of 16, 32 and 64 MiB on one filesystem) and 300 random ones with 1 to 8 VDisks per PDisk and mixed chunk sizes. In every step it checked that:
 
-- the promised growth never exceeds `A`, and the pool is never below used + READY + creating;
+- the promised growth never exceeds the budget in bytes or in files, and the pool is never below used + READY + creating;
 - no grant leaves fewer READY files than its class must leave;
-- after the pool has shrunk, the requests that still wait fit into the new pool;
+- after the pool has shrunk, every request that still waits passes the admission check behind the ones ahead of it;
 - each request gets at most one answer, and none is left waiting longer than the limit.
 
-It is a check of the rules, not of any YDB code. It ignores personal quotas, the static-group reserve, and everything a VDisk does.
+Comparison with the rule of revision 3, which checked only the table of section 6.2 after a shrink:
+
+- *State of remark R1:* pool of 768 chunks, 491 in use, 13 READY, one user write for 1 chunk waits, pool shrinks to 510. The old rule grants the request and leaves 18 free chunks, below PRE_ORANGE at 25. The new rule refuses it.
+- *The 300 random scenarios:* the old rule granted 34 requests that would not have been admitted any more after a shrink, the new one none. In return, 182 instead of 146 requests were refused after a shrink, of about 168,700 grants.
+
+The definition of `pending_i` matters. If files count as pending until their batch ends, instead of until their `fallocate` has returned, the pool in the quota scenario changed 20 times instead of never.
+
+The model is a check of the rules, not of any YDB code. It ignores personal quotas, the static-group reserve, and everything a VDisk does. B.14 covers the first two with the original tracker.
 
 **B.12 Overwriting a file before it is deleted.** A fully written 32 MiB file was overwritten twice and then deleted, on 512 MiB images. Data written to the loop device, the same in two runs on ext4 and XFS:
 
@@ -1653,18 +1876,77 @@ It is a check of the rules, not of any YDB code. It ignores personal quotas, the
 | Two buffered passes, one `fsync` | 32 MiB, one pass | 32 MiB |
 | Two passes with `O_DIRECT` and `O_SYNC` | 64 MiB, both passes | 64 MiB |
 
+`O_DSYNC` was not tested here.
+
+**B.13 Log pool: highest occupancy and restarts.** The first program uses only the original tracker headers. It takes log chunks with the checks of `AllocateLogChunks()` until each kind of log write is refused. Highest number of used chunks, without the chunk for a flush:
+
+| Log pool (common + static part) | Ordinary, dynamic VDisk | Ordinary, static VDisk | May be written in RED, dynamic VDisk | May be written in RED, static VDisk |
+|---|---|---|---|---|
+| 14 + 2 (revision 3) | 11 | 11 | 12 | 13 |
+| 14 + 3 | 11 | 13 | 12 | 14 |
+| 15 + 3 | 12 | 14 | 13 | 15 |
+| 21 + 3 | 17 | 19 | 18 | 20 |
+| 39 + 5 | 33 | 38 | 35 | 39 |
+
+With a static part of 2, an ordinary write of a static VDisk gets no further than one of a dynamic VDisk. In every pool of 8 to 64 chunks, at least 2 chunks remain that no log write can take.
+
+The second program is a model of the log at the level of sectors, on top of the same headers. It repeats the arithmetic of `PreallocateLogChunks()`, `LogHeader()`, `LogDataPart()`, `TerminateLog()`, `NextSector()`, `LogFlush()`, `InitCommonLogger()` and `LogNonceJump()`. A crash keeps any prefix of the sectors written since the last flush.
+
+- **Chunks needed by one start,** for every recovered position in a chunk with 8,189 usable sectors, numbered from 0: none up to sector 8,187; one in sector 8,188, for the nonce jump; one at the end of the chunk, for the switch. Never two.
+- **Full log with today's rules.** One VDisk writes records that may be written in RED, nobody cuts the log, and every record is followed by a flush; 200 runs per case. Most runs ended with a refused record. `LogFlush()` found no chunk, which aborts the process, in 25 runs with a block-device pool of 200 + 70 and a static VDisk, in 20 with a pool of 200 and no static VDisk, and in 5 and 24 with 14 + 2 and a dynamic or static VDisk. With the margin of one eighth of a chunk it never happened.
+- **Random records, cuts and crashes,** 2,000 runs per pool with about 200,000 restarts, and small chunks of 64 sectors to reach the limits often. With the rules of revision 3 and 14 + 2 chunks, 670 runs ended in the abort and 164 in a start without a log chunk. With the rules of section 7.1, no run of any pool ended in the abort. No start took more than one chunk. A reserve chunk was taken only after at least 8 restarts in the same chunk, which is the margin at this chunk size. No restart changed the log colours. With 14 + 3 chunks, a start failed only after at least 26 more restarts since the first reserve chunk had been taken.
+- **Restarts in a row from the highest occupancy,** 14 + 3 chunks of 32 MiB. With restarts only, restart 1,032 takes the first reserve chunk, and restart 25,599 is the first that fails. If the VDisks write after every restart until they are refused, and never cut the log, restart 4,114 is the first that fails.
+
+This is a check of the rules and of the arithmetic, not a test on a PDisk.
+
+**B.14 Checking waiting reservations again after a shrink.** The original tracker headers, the checks of `AllocateChunkForOwner()` and the sequence of section 8.2. In each case one request for 1 chunk was admitted and waits, and then the pool shrinks:
+
+| Waiting request | Pool | In use | What refuses it | Table of section 6.2 alone |
+|---|---|---|---|---|
+| Ordinary user write | 768 → 510 | 491 | Colour of the pool: PRE_ORANGE starts at 25 | Keeps it |
+| User write that must be accepted (bound RED) | 768 → 500 | 491 | Headroom | Keeps it |
+| Ordinary user write, colour border ORANGE | 900 → 720 | 280, of these 240 by its owner | Personal quota | Keeps it |
+| Ordinary user write, next to a static VDisk without chunks | 1,200 → 745 | 700 | Static reserve | Keeps it |
+| Recovery | 768 → 499 | 491 | Headroom | Refuses it |
+| Compaction | 768 → 494 | 491 | BLACK | Refuses it |
+
+In 194,000 random cases with 1 to 8 waiting requests of three VDisks, the free count was never negative after the change. Limits, use, static reserve, colours and headroom of all VDisks were always the same as in a new tracker with the new limit, the same chunks and the requests that were kept. The table alone would have kept 753,532 requests instead of 720,938.
+
+If the check also ran when the pool stays the same or grows, it would refuse a few waiting requests, 131 in 49,732 cases. The reason in most of them: a request of a better class arrived later and is now counted first.
+
+**B.15 Creating chunk files in batches.** Files of 32 MiB were created, allocated and synced, and then the directory was synced once. Mean of 20 repetitions, counted at the loop device. Flushes per batch:
+
+| Files in the batch | Each file synced before the next is created, ext4 / XFS | All created first, then synced one after another, ext4 / XFS | The same with overlapping syncs, ext4 / XFS |
+|---|---|---|---|
+| 1 | 2.0 / 2.0 | 2.0 / 2.0 | 2.0 / 2.0 |
+| 4 | 8.1 / 8.0 | 5.0 / 5.0 | 2.0 / 4.0 |
+| 8 | 16.1 / 16.0 | 9.0 / 9.0 | 3.4 / 5.7 |
+| 16 | 32.0 / 32.0 | 17.0 / 17.0 | 6.8 / 8.1 |
+
+- On ext4, 8 files also wrote 44 KiB instead of 256 KiB.
+- Syncing the directory after every file instead of once changed nothing.
+- With `O_SYNC` on the descriptor that creates and allocates the files, every variant needed about 3 flushes per file, whatever the size of the batch.
+- `statvfs` right after `fallocate`, before any sync, already showed the full 32 MiB as used, for 20 of 20 files on both filesystems.
+
+These are counts on a loop device. They say nothing about latency or about the effect on other I/O.
+
+**B.16 Lock on a directory.** On ext4 and XFS, one process took an exclusive `flock` on a directory. A second process was refused, also through a symbolic link to the directory and after files inside had been created and renamed. After the first process closed the descriptor, the second one got the lock.
+
 # Appendix C. Sizing arithmetic
 
 **SysLog.** Record size = 3,128 bytes (`TSysLogRecord`) + 2,048 bytes (first nonces) + 10 bytes per chunk + 1 bit per chunk. A sector carries 4,064 bytes minus page headers. SysLog = 16 × sectors per record × 3 × 4 KiB.
 
-**Log pool.** Smallest pool whose colour is still GREEN when `cut threshold + 1` chunks are used, plus the static-group part. For 16 VDisks: the threshold is 20, so 21 chunks may be used. Of 44 chunks, 5 are the static part. CYAN starts at 17 free chunks of the other 39, and 18 are free. Used chunks at which each colour first appears, for the part without the static bonus:
+**Log pool.** Smallest pool whose colour is still GREEN when `cut threshold + 1` chunks are used, plus the static-group part. For 16 VDisks: the threshold is 20, so 21 chunks may be used. Of 44 chunks, 5 are the static part. CYAN starts at 17 free chunks of the other 39, and 18 are free. Used chunks at which each colour first appears, for the common part alone:
 
-| Pool | CYAN | LIGHT_YELLOW | YELLOW | PRE_ORANGE | RED |
-|---|---|---|---|---|---|
-| 8 | 1 | 2 | 3 | 5 | 7 |
-| 14 | 6 | 7 | 8 | 10 | 12 |
-| 16 | 8 | 9 | 10 | 12 | 14 |
-| 24 | 14 | 15 | 16 | 19 | 21 |
+| Common part | CYAN | LIGHT_YELLOW | YELLOW | PRE_ORANGE | RED | BLACK |
+|---|---|---|---|---|---|---|
+| 8 | 1 | 2 | 3 | 5 | 7 | 8 |
+| 14 | 6 | 7 | 8 | 10 | 12 | 13 |
+| 15 | 7 | 8 | 9 | 11 | 13 | 14 |
+| 21 | 12 | 13 | 14 | 16 | 18 | 19 |
+| 39 | 22 | 24 | 26 | 31 | 34 | 36 |
+
+Log writes stop one chunk before BLACK. The chunks from there on, in both parts, are the restart reserve of section 7.1.
 
 **User pool.** Free chunks at which each colour starts, with the 13 % base and the fixed minimum counts of section 6.2 (calculated by the original `TQuotaRecord`):
 
@@ -1677,11 +1959,13 @@ It is a check of the rules, not of any YDB code. It ignores personal quotas, the
 
 **Minimum for the first start.** With 64 chunks, YELLOW starts at 16 free chunks. After the floors of one static and one database VDisk (24 chunks), 24 chunks or 768 MiB remain. With fewer chunks, the fixed minimum counts would take most of the pool.
 
-**Worked example**, first row of section 10.3 in the specification: 40 GiB − 2 GiB other software − 2 GiB reserve − 3 × 548 MiB fixed files = 34.4 GiB, or 366 chunks per PDisk. YELLOW starts at 29 free chunks, which leaves 337. Minus a floor of 24 chunks leaves 313 chunks, or 9.8 GiB. Nine PDisks hold 88.0 GiB; divided by 3 copies and by an overhead of 2.5, this gives 11.7 GiB. With R = 6 it is 5.8 GiB.
+**Worked example**, first row of section 10.3 in the specification: 40 GiB − 2 GiB other software − 2 GiB reserve − 3 × 580 MiB fixed files = 34.3 GiB, or 365 chunks per PDisk. YELLOW starts at 29 free chunks, which leaves 336. Minus a floor of 24 chunks leaves 312 chunks, or 9.8 GiB. Nine PDisks hold 87.8 GiB; divided by 3 copies and by an overhead of 2.5, this gives 11.7 GiB. With R = 6 it is 5.8 GiB.
 
 # Appendix D. Changes after the reviews
 
 Sections D.1 to D.5 describe revision 2, which answers the first review (`pdisk-filesystem-variant-review.md`). Section D.6 describes revision 3, which answers the second one (`pdisk-filesystem-variant-review-2.md`). Every claim was checked in the code before the text was changed.
+
+This appendix is history. Revision 4 changed two of its decisions again: chunk files are no longer opened on the submit thread (D.4, item 6), and waiting reservations are checked after the limits have changed, not before (D.6, item 5). See Appendix E.
 
 ## D.1 Blocking issues
 
@@ -1759,3 +2043,63 @@ Changes that follow from these items or from checking them:
 - **Item 1:** the document used "system reserve" for two different things. Sections 7.2, 15.2, B.8 and P2.2 now name the quota record `OwnerSystemReserve`, whose size is 0. The system reserve of at least 3 is the one in section 6.2.
 - **Item 4:** `used_i`, `ready_i`, `creating_i`, `absent_i` and `fixed_i` are now defined in section 8.1.
 - **B5:** the second review accepted the note in D.2 only in part. It is right, and the note is corrected.
+
+# Appendix E. Revision 4: remarks R1 to R10
+
+This appendix answers the additional review (`fileset-pdisk-review-remarks.md`). **In this appendix, R1 to R10 are the remarks of that review, not the requirements of section 2.2.** Every code claim was checked in the commit named at the top before the text was changed. No remark was rejected.
+
+## E.1 Decisions
+
+| Remark | Result | Decision | Specification | Plan | Tests |
+|---|---|---|---|---|---|
+| **R1** Waiting reservation after a shrink | Accepted | When the pool shrinks, the charges of the waiting reservations are released, the limits change, and each reservation runs through the same admission check again, in service order. What fails is refused | 6.4, 8.2 | P3.3, P4.2 | U9, U14, U16; B.11, B.14 |
+| **R2** Restart with a full log | Accepted | The chunks that no log write can take, because the log would become BLACK, are the reserve: 3 of 17, never less than 2. One start needs at most one. Log writes use at most 14 of 17 chunks and leave a margin in the last one. This also closes an abort in `LogFlush()` | 3.4, 7.1 to 7.3, 8.4, 12.1, 12.2, 15.2 | P0.7, P0.9, P2.2 | U7, U13, U18, I16, I18; B.13 |
+| **R3** Metadata while formatting | Accepted | The old copy stays in its own file, `unformatted`, until the new copy and the final format record are durable. The metadata must fit before anything is changed. A failed write is a failed format. For `obliterate` and lost filesystems, a minimum number of other copies and a procedure are defined | 3.2, 5.1, 5.4, 5.5, 11.4, 12.1, 12.2, 15.2 | P0.10, P1.2, P1.3, P1.5 | I7, I19, DR2, F3, F8 |
+| **R4** Sync helpers hide errors | Accepted | `IFilesystemOps` returns every `errno`. The helpers of `util` are not used. A chunk becomes READY only after both syncs returned 0 | 6.3, 12.2 | P0.2, P3.2 | U5, U8, U17, DR2 |
+| **R5** One chunk size per filesystem | Accepted, second option | The broker shares bytes, and each PDisk converts its share with its own chunk size. A mismatch is no error | 8.1, 11.2 | P4.1 | U10, M9; B.11 |
+| **R6** `O_DSYNC` | Accepted | `O_SYNC` stays the default for every write. `O_DSYNC` is a candidate for allocated files, never for formatting, and for shred only after its own proof. Open as Q12. `FlushAsync` is described as an ordering barrier only | 3.2, 5.4, 5.8, 6.7, 11.2, 16.1, 18 | P0.11, P1.1, P7.2 | L7, L14 |
+| **R7** First write into a new chunk | Accepted | `fallocate` only stays the default. Three strategies are compared before the defaults are frozen. Open as Q13 | 6.3, 11.2, 16.1, 18 | P0.11, P3.2, P7.2 | L8 |
+| **R8** Creation in batches | Accepted with a different design | At most 8 files per batch and one directory sync. All files are created before the first sync, which halves the flushes without any parallel work. Overlapping syncs are a setting, off by default. Open as Q14 | 6.3, 11.2, 16.1, 18 | P0.11, P3.2, P7.2 | U8, DR2, L9; B.15 |
+| **R9** Opening files in `Submit()` | Accepted | READY chunks are open before they are handed out. `TFileSetOps` opens closed files, and the request waits before it enters the device queue. The limit is 4,096 files per PDisk, open as Q15 | 5.5, 5.6, 12.2, 16.1, 18 | P1.1, P1.7, P3.2 | U2, U5, X5, L10 |
+| **R10** Group commit, io_uring | Accepted | Later work. v1 keeps today's log batches and measures them on FileSet | 5.8, 16.1 | P7.2; part 2, section 4 | L1 |
+
+L11, L12 and L13 were added as the review asked. They belong to no single remark.
+
+## E.2 Code claims that did not fully hold
+
+The conclusions of the review stand in all cases. These details differ:
+
+- **R1, formula.** The review says that PRE_ORANGE is `max(cyan * 50 / 1000, 12)`. The 50 per mille apply to the size of the pool: `max(pool * 50 / 1000, 12)`. The base value `cyan` only determines the per mille (`MakeChunkLimits`, `TDiskColor::CalculateQuota` in `pdisk/blobstorage_pdisk_color_limits.h`). The numbers in the review are right: 510 × 50 / 1000 gives 25.
+- **R1, wording of the tests.** A shrink never raises a colour boundary. In the example it falls from 38 to 25, but the free count falls from 277 to 19. U9, U14 and U16 are worded accordingly.
+- **R2, a further chunk for the nonce jump.** Each of the two steps can need a chunk, but never both in one start. After the switch, the log is at the beginning of an empty chunk with 8,189 free sectors, and the record needs one (`InitCommonLogger`, `LogNonceJump`, `PreallocateLogChunks` in `pdisk/blobstorage_pdisk_impl_log.cpp`). So one chunk per start covers both steps.
+
+Two gaps are larger than the review says:
+
+- **R3.** `WriteMetadataSync()` returns `false` only if slots are missing. If the write itself fails, it returns `true`, because `PwriteSync()` reports no error.
+- **R9.** A blocked submit thread also stops the PDisk thread, as soon as more than 32 KiB are queued (`TSubmitThreadBase::Schedule` in `pdisk/blobstorage_pdisk_blockdevice_async.cpp`).
+
+## E.3 Found while checking the review
+
+- **`LogFlush()` can abort the process when the log pool is full.** This concerns block devices today. It is fixed together with the restart, because the restart alone would not make a full log safe (P0.9, U18).
+- **A static log part of 2 chunks is useless for ordinary log writes.** It now has at least 3. The default pool grows from 16 to 17 chunks and the fixed footprint from 548 to 580 MiB per PDisk. Sections 5.7, 7.1, 10.3 and Appendix C are recalculated.
+- **Creating files with `O_SYNC` makes every `fallocate` synchronous,** and batches then save nothing. New files are created through a separate descriptor (6.3, B.15).
+- **Waiting reservations must not be checked again when the pool grows.** That would refuse requests for no reason (8.2, B.14).
+- **Files being created were counted twice** if a sample was taken in the middle of a batch. `pending_i` is now defined exactly (8.1, B.11).
+- **The loop devices of B.3 have no FUA,** so that experiment could not show the case in which `O_DSYNC` should be faster (5.8).
+
+Decisions D1 to D10 are the same. D11 and D12 are new.
+
+## E.4 What is known, and how
+
+| Remark | Read in the code | Measured for earlier revisions | Measured or modelled for revision 4 | Still unmeasured |
+|---|---|---|---|---|
+| R1 | Checks of an allocation | Resizing the tracker (B.9) | B.11, B.14 | Behaviour of a running PDisk |
+| R2 | Log writer, reader and start | Limits of `Reset()` (B.8) | B.13 | Both failures on a running PDisk; log use under real load (Q1) |
+| R3 | Formatting, metadata, quorum of distconf | | Lock on a directory (B.16) | Size of real distconf records (Q9) |
+| R4 | Sync helpers | | | |
+| R5 | | `statvfs` (B.6) | B.11 | |
+| R6 | Open flags, `FlushAsync` | Device writes and flushes (B.3) | No FUA on the devices used | Latency, devices with FUA, power loss (Q12) |
+| R7 | | Device writes and flushes (B.3) | | Latency, extra bytes written (Q13) |
+| R8 | | One file (B.7) | Flushes per batch (B.15) | Creation time, effect on log writes (Q14) |
+| R9 | Submit thread, barrier | | | Duration of an `open`, memory, startup time (Q15) |
+| R10 | Log batches, buffers | Flushes per write (B.3) | | Gain for batches larger than one buffer |
