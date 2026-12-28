@@ -111,7 +111,7 @@ bool TPDisk::InitCommonLogger() {
             InitialTailBuffer, PCtx, &DriveModel, Cfg->FeatureFlags.GetEnablePDiskDataEncryption(), {}));
     InitialTailBuffer = nullptr;
     if (sectorIdx >= UsableSectorsPerLogChunk()) {
-        if (!AllocateLogChunks(1, 0, OwnerSystem, 0, EOwnerGroupType::Static, true)) {
+        if (!AllocateLogChunks(1, 0, OwnerSystem, 0, EOwnerGroupType::Static, true, 0, true)) {
             return false;
         }
         CommonLogger->SwitchToNewChunk(TReqId(TReqId::InitCommonLoggerSwitchToNewChunk, 0), nullptr);
@@ -202,7 +202,9 @@ bool TPDisk::LogNonceJump(ui64 previousNonce) {
 
     Y_VERIFY_S(CommonLogger->NextChunks.size() == 0, PCtx->PDiskLogPrefix);
     if (!PreallocateLogChunks(CommonLogger->SectorBytesFree, OwnerSystem, 0, EOwnerGroupType::Static, true)) {
-        return false;
+        if (!AllocateLogChunks(1, 0, OwnerSystem, 0, EOwnerGroupType::Static, true, 0, true)) {
+            return false;
+        }
     }
     TVector<ui32> logChunksToCommit;
     if (CommonLogger->NextChunks.size()) {
@@ -999,12 +1001,29 @@ bool TPDisk::PreallocateLogChunks(ui64 headedRecordSize, TOwner owner, ui64 lsn,
         }
     }
 
+    if (additionalChunksNeeded == 0 && CommonLogger) {
+        const ui64 usable = UsableSectorsPerLogChunk();
+        const ui64 marginSectors = Max<ui64>(1, usable / 8);
+        const ui64 sectorsLeft = usable > CommonLogger->SectorIdx ? usable - CommonLogger->SectorIdx : 0;
+        if (sectorsLeft < marginSectors) {
+            TString errorReason;
+            TOwner keeperOwner = (ownerGroupType == EOwnerGroupType::Dynamic ? OwnerSystem : OwnerCommonStaticLog);
+            using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
+            double occupancy;
+            TColor::E color = Keeper.EstimateSpaceColor(keeperOwner, 1, &occupancy);
+            if (color == TColor::BLACK || (color >= TColor::RED && !isAllowedForSpaceRed)) {
+                return false;
+            }
+            Y_UNUSED(errorReason);
+        }
+    }
+
     return AllocateLogChunks(additionalChunksNeeded, additionalChunksContainingPayload, owner, lsn, ownerGroupType,
         isAllowedForSpaceRed, firstLsnToKeep);
 }
 
 bool TPDisk::AllocateLogChunks(ui32 chunksNeeded, ui32 chunksContainingPayload, TOwner owner, ui64 lsn,
-        EOwnerGroupType ownerGroupType, bool isAllowedForSpaceRed, ui64 firstLsnToKeep) {
+        EOwnerGroupType ownerGroupType, bool isAllowedForSpaceRed, ui64 firstLsnToKeep, bool allowRestartReserve) {
     TGuard<TMutex> guard(StateMutex);
     TOwner keeperOwner = (ownerGroupType == EOwnerGroupType::Dynamic ? OwnerSystem : OwnerCommonStaticLog);
 
@@ -1021,10 +1040,8 @@ bool TPDisk::AllocateLogChunks(ui32 chunksNeeded, ui32 chunksContainingPayload, 
     using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
     double occupancy;
     TColor::E color = Keeper.EstimateSpaceColor(keeperOwner, chunksNeeded, &occupancy);
-    if (color >= TColor::RED && !isAllowedForSpaceRed) {
-        return false;
-    }
-    if (color == TColor::BLACK) {
+    bool quotaRefused = (color >= TColor::RED && !isAllowedForSpaceRed) || color == TColor::BLACK;
+    if (quotaRefused && !allowRestartReserve) {
         return false;
     }
 
@@ -1051,7 +1068,9 @@ bool TPDisk::AllocateLogChunks(ui32 chunksNeeded, ui32 chunksContainingPayload, 
     TString errorReason;
     bool isDirtyMarked = false;
     for (ui32 i = 0; i < chunksNeeded; ++i) {
-        ui32 chunkIdx = Keeper.PopOwnerFreeChunk(keeperOwner, errorReason);
+        ui32 chunkIdx = (quotaRefused && allowRestartReserve)
+            ? Keeper.PopOwnerFreeChunkForRestart(keeperOwner, errorReason)
+            : Keeper.PopOwnerFreeChunk(keeperOwner, errorReason);
         Y_VERIFY_S(chunkIdx, PCtx->PDiskLogPrefix << "errorReason# " << errorReason);
         Y_VERIFY_S(ChunkState[chunkIdx].OwnerId == OwnerUnallocated ||
                 ChunkState[chunkIdx].OwnerId == OwnerUnallocatedTrimmed, PCtx->PDiskLogPrefix <<
@@ -1199,7 +1218,18 @@ void TPDisk::LogFlush(TCompletionAction *action, TVector<ui32> *logChunksToCommi
     if (!CommonLogger->IsEmptySector()) {
         size_t prevPreallocatedSize = CommonLogger->NextChunks.size();
         if (!PreallocateLogChunks(CommonLogger->SectorBytesFree, OwnerSystem, 0, EOwnerGroupType::Static, true)) {
-            Y_ABORT_S(PCtx->PDiskLogPrefix << "Last chunk is over, how did you do that?!");
+            if (!AllocateLogChunks(1, 0, OwnerSystem, 0, EOwnerGroupType::Static, true, 0, true)) {
+                YDB_LOG_P_LOG(PRI_ERROR, "LogFlush could not allocate a log chunk",
+                    {"marker", "BPD70"});
+                *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::CommonLoggerInitError;
+                *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
+                if (action) {
+                    action->SetResult(EIoResult::NoSpaceLeft);
+                    action->SetErrorReason("LogFlush could not allocate a log chunk");
+                    action->Exec(PCtx->ActorSystem);
+                }
+                return;
+            }
         }
         size_t nextPreallocatedSize = CommonLogger->NextChunks.size();
         if (nextPreallocatedSize != prevPreallocatedSize && logChunksToCommit) {

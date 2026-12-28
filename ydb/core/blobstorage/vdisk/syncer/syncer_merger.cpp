@@ -535,7 +535,17 @@ class TIndexMergerActor : public TActorBootstrapped<TIndexMergerActor> {
         ProcessWrites();
     }
 
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        ReserveChunk((EWriterType)ev->Get()->Tag);
+    }
+
     void Handle(NPDisk::TEvChunkReserveResult::TPtr& ev) {
+        if (ev->Get()->Status == NKikimrProto::OUT_OF_SPACE) {
+            Y_VERIFY_S(ReservesInFlight, VCtx->VDiskLogPrefix);
+            --ReservesInFlight;
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(ev->Cookie));
+            return;
+        }
         CHECK_PDISK_RESPONSE(VCtx, ev, TActivationContext::AsActorContext());
 
         Y_VERIFY_S(ReservesInFlight, VCtx->VDiskLogPrefix);
@@ -584,6 +594,7 @@ class TIndexMergerActor : public TActorBootstrapped<TIndexMergerActor> {
     STRICT_STFUNC(MainFunc,
         hFunc(TEvBlobStorage::TEvVSyncFullResult, Handle)
         hFunc(NPDisk::TEvChunkReserveResult, Handle)
+        hFunc(TEvents::TEvWakeup, Handle)
         hFunc(NPDisk::TEvChunkWriteResult, Handle)
         hFunc(TEvAddFullSyncSstsResult, Handle)
         HFunc(TEvents::TEvPoisonPill, HandlePoison)

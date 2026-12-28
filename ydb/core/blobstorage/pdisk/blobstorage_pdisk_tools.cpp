@@ -11,6 +11,7 @@
 #include "blobstorage_pdisk_state.h"
 #include "blobstorage_pdisk_thread.h"
 #include "blobstorage_pdisk_tools.h"
+#include "blobstorage_pdisk_fileset.h"
 #include "blobstorage_pdisk_util_countedqueueoneone.h"
 #include "blobstorage_pdisk_writer.h"
 
@@ -56,6 +57,18 @@ void FormatPDisk(TString path, ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 us
 
     bool isBlockDevice = false;
     NPDisk::EDeviceType deviceType = NPDisk::DEVICE_TYPE_ROT;
+    NPDisk::TFileSetGeometry fileSetGeometry;
+    const bool isFileSet = !options.SectorMap && IsFileSetDirectory(path);
+    TFormatOptions formatOptions = options;
+    if (isFileSet) {
+        if (diskSizeBytes == 0) {
+            diskSizeBytes = 8ull << 30;
+        }
+        ui32 chunkSizeBytesFileSet = formatOptions.PhysicalChunkSizeBytes.value_or(32u << 20);
+        PrepareFileSetForFormat(path, diskSizeBytes, chunkSizeBytesFileSet, 2, 1, fileSetGeometry);
+        formatOptions.PhysicalChunkSizeBytes = chunkSizeBytesFileSet;
+    }
+
     if (options.SectorMap) {
         if (diskSizeBytes) {
             options.SectorMap->ForceSize(diskSizeBytes);
@@ -74,8 +87,8 @@ void FormatPDisk(TString path, ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 us
                 ->DetectFileParameters(path, diskSizeBytes, isBlockDevice);
         }
     }
-    if (options.PhysicalChunkSizeBytes) {
-        const ui32 physicalChunkSizeBytes = *options.PhysicalChunkSizeBytes;
+    if (formatOptions.PhysicalChunkSizeBytes) {
+        const ui32 physicalChunkSizeBytes = *formatOptions.PhysicalChunkSizeBytes;
         if (physicalChunkSizeBytes == 0 || physicalChunkSizeBytes % sectorSizeBytes != 0 ||
                 physicalChunkSizeBytes % NPDisk::ChunkSizeAlignment != 0) {
             ythrow yexception() << "physicalChunkSizeBytes# " << physicalChunkSizeBytes <<
@@ -84,7 +97,7 @@ void FormatPDisk(TString path, ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 us
         }
     }
     // Space occupied by a chunk on the device; the user-accessible size is derived back from it by PDisk.
-    const ui32 chunkSizeBytes = options.PhysicalChunkSizeBytes.value_or(userAccessibleChunkSizeBytes);
+    const ui32 chunkSizeBytes = formatOptions.PhysicalChunkSizeBytes.value_or(userAccessibleChunkSizeBytes);
 
     if (options.EnableSmallDiskOptimization && diskSizeBytes > 0 && diskSizeBytes < NPDisk::SmallDiskSizeBoundary &&
         chunkSizeBytes > NPDisk::SmallDiskMaximumChunkSize) {
@@ -109,7 +122,7 @@ void FormatPDisk(TString path, ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 us
     cfg->EnableFormatAndMetadataEncryption = options.EnableFormatAndMetadataEncryption;
     cfg->PlainDataChunks = options.PlainDataChunks;
 
-    if (!isBlockDevice && !cfg->UseSpdkNvmeDriver && !options.SectorMap) {
+    if (!isBlockDevice && !isFileSet && !cfg->UseSpdkNvmeDriver && !options.SectorMap) {
         // path is a regular file
         if (diskSizeBytes == 0) {
             ythrow yexception() << "Can't create file with 0 size, path# " << path;
@@ -133,7 +146,7 @@ void FormatPDisk(TString path, ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 us
     pDisk->WriteDiskFormat(diskSizeBytes, sectorSizeBytes, userAccessibleChunkSizeBytes, diskGuid,
         chunkKey, logKey, sysLogKey, mainKey, textMessage, options.IsErasureEncodeUserLog,
         options.TrimEntireDevice, options.Metadata, cfg->PlainDataChunks,
-        options.ForceRandomizeMagic, options.PhysicalChunkSizeBytes);
+        formatOptions.ForceRandomizeMagic, formatOptions.PhysicalChunkSizeBytes);
 }
 
 bool ReadPDiskFormatInfo(const TString &path, const NPDisk::TMainKey &mainKey, TPDiskInfo &outInfo,
@@ -249,6 +262,10 @@ bool ReadPDiskFormatInfo(const TString &path, const NPDisk::TMainKey &mainKey, T
 }
 
 void ObliterateDisk(TString path) {
+    if (IsFileSetDirectory(path)) {
+        ObliterateFileSet(path);
+        return;
+    }
     TFile f(path, OpenExisting | RdWr);
     f.Flock(LOCK_EX | LOCK_NB);
 

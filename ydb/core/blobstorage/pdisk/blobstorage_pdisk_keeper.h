@@ -130,6 +130,18 @@ public:
         }
     }
 
+    TChunkIdx PopOwnerFreeChunkForRestart(TOwner owner, TString &outErrorReason) {
+        TChunkIdx idx = PopOwnerFreeChunk(owner, outErrorReason);
+        if (idx) {
+            return idx;
+        }
+        idx = PopFree(outErrorReason);
+        if (idx) {
+            ChunkTracker.TryAllocateLogRestartReserve(outErrorReason);
+        }
+        return idx;
+    }
+
     TVector<TChunkIdx> PopOwnerFreeChunks(TOwner owner, ui32 chunkCount, TString &outErrorReason) {
         TVector<TChunkIdx> chunks;
         if (ChunkTracker.TryAllocate(owner, chunkCount, outErrorReason)) {

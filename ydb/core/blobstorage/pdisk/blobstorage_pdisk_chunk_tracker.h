@@ -317,6 +317,8 @@ using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
     TStackVec<TOwner, 8> DynamicOwners; // Likewise; used by the compaction arbiter
     ui64 SystemReserveChunks = 0;
     ui64 MaintenanceReserveChunks = 0;
+    i64 LogRestartReserveUsed = 0;
+    i64 SysReserveSize = 5;
 
     TColor::E ColorBorder = NKikimrBlobStorage::TPDiskSpaceColor::GREEN;
     double ColorBorderOccupancy = 0;
@@ -329,8 +331,6 @@ public:
     // OwnerCommonStaticLog - common static log bonus
     //
     // OwnerBeginUser - per-VDisk qouta
-
-    const i64 SysReserveSize = 5;
 
     TChunkTracker()
         : GlobalQuota(new TPerOwnerQuotaTracker())
@@ -345,6 +345,9 @@ public:
         IsResetting = true;
 
         GlobalQuota->Reset(params.TotalChunks, limits);
+        SharedQuota.Reset(new TQuotaRecord());
+        OwnerQuota->Reset(0, ChunkLimits);
+        LogRestartReserveUsed = 0;
         i64 unappropriated = params.TotalChunks;
 
         unappropriated += GlobalQuota->AddSystemOwner(OwnerSystemLog, params.SysLogSize, "SysLog");
@@ -434,10 +437,17 @@ public:
 
         if (params.CommonLogSize) {
             if (params.SeparateCommonLog) {
-                if (!GlobalQuota->InitialAllocate(OwnerSystem, params.CommonLogSize)) {
-                    outErrorReason = (TStringBuilder() << "Error InitialAllocate with SeparateCommonLog, size# " << params.CommonLogSize);
-                    return false;
+                i64 remaining = params.CommonLogSize;
+                TString allocError;
+                i64 chargedCommon = 0;
+                while (chargedCommon < remaining && GlobalQuota->TryAllocate(OwnerSystem, 1, allocError)) {
+                    ++chargedCommon;
                 }
+                remaining -= chargedCommon;
+                while (remaining > 0 && GlobalQuota->TryAllocate(OwnerCommonStaticLog, 1, allocError)) {
+                    --remaining;
+                }
+                LogRestartReserveUsed = remaining;
             } else {
                 if (!SharedQuota->InitialAllocate(params.CommonLogSize)) {
                     outErrorReason = (TStringBuilder() << "Error InitialAllocate, size# " << params.CommonLogSize);
@@ -547,7 +557,17 @@ public:
     }
 
     i64 GetLogChunkCount() const {
-        return GlobalQuota->GetUsed(OwnerSystem);
+        return GlobalQuota->GetUsed(OwnerSystem) + GlobalQuota->GetUsed(OwnerCommonStaticLog) + LogRestartReserveUsed;
+    }
+
+    i64 GetLogRestartReserveUsed() const {
+        return LogRestartReserveUsed;
+    }
+
+    bool TryAllocateLogRestartReserve(TString &outErrorReason) {
+        Y_UNUSED(outErrorReason);
+        ++LogRestartReserveUsed;
+        return true;
     }
 
     /////////////////////////////////////////////////////
@@ -851,6 +871,14 @@ public:
                 case OwnerCommonStaticLog:
                 case OwnerSystem:
                 {
+                    // Freed log chunks refill the restart reserve first, then the static part, then the common part.
+                    i64 refillReserve = Min(LogRestartReserveUsed, count);
+                    LogRestartReserveUsed -= refillReserve;
+                    count -= refillReserve;
+                    if (count == 0) {
+                        RecomputeCommonStaticLog();
+                        break;
+                    }
                     // Chunk release for common log (fill bonus pool first, then fill the common pool)
                     i64 usedBonus = GlobalQuota->GetUsed(OwnerCommonStaticLog);
                     i64 releaseBonus = Min(usedBonus, count);

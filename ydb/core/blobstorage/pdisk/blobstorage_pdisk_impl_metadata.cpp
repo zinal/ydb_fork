@@ -717,8 +717,12 @@ namespace NKikimr::NPDisk {
                     rawDeviceSize = Cfg->SectorMap->GetDeviceSize();
                 } else {
                     try {
-                        bool isBlockDevice = false;
-                        DetectFileParameters(Cfg->Path, rawDeviceSize, isBlockDevice);
+                        if (BlockDevice && BlockDevice->GetFileSetControl()) {
+                            rawDeviceSize = BlockDevice->GetFileSetControl()->GetUnformattedSize();
+                        } else {
+                            bool isBlockDevice = false;
+                            DetectFileParameters(Cfg->Path, rawDeviceSize, isBlockDevice);
+                        }
                     } catch (const std::exception&) {
                         rawDeviceSize = 0;
                     }
@@ -900,7 +904,9 @@ namespace NKikimr::NPDisk {
             const size_t payloadSize = Min<size_t>(slotSize, metadataSize - offset);
             TRcBuf payload = CreateMetadataPayload(metadata, offset, payloadSize, format.SectorSize,
                 format.ChunkKey, 1, i, numSlotsRequired, (ui64*)(void*)&format.ChunkKey);
-            BlockDevice->PwriteSync(payload.data(), payload.size(), format.Offset(key.ChunkIdx, key.OffsetInSectors), {}, nullptr);
+            if (!BlockDevice->PwriteSync(payload.data(), payload.size(), format.Offset(key.ChunkIdx, key.OffsetInSectors), {}, nullptr)) {
+                return false;
+            }
         }
 
         return true;

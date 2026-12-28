@@ -142,6 +142,13 @@ namespace NKikimr {
             return msg;
         }
 
+        void RetryReserve() {
+            Y_VERIFY_S(State == EState::NOT_READY, ReplCtx->VCtx->VDiskLogPrefix);
+            PendingPDiskMsg = NActors::MakeEventUnique<NPDisk::TEvChunkReserve>(ReplCtx->PDiskCtx->Dsk->Owner,
+                ReplCtx->PDiskCtx->Dsk->OwnerRound, MinReservedChunksCount - ReservedChunks.size());
+            State = EState::PDISK_MESSAGE_PENDING;
+        }
+
         void Apply(NPDisk::TEvChunkReserveResult* ev) {
             Y_VERIFY_S(State == EState::NOT_READY, ReplCtx->VCtx->VDiskLogPrefix);
 

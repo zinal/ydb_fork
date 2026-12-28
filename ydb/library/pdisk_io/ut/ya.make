@@ -2,6 +2,8 @@ UNITTEST_FOR(ydb/library/pdisk_io)
 
 SRCS(
     aio_completion_ut.cpp
+    filesystem_ops_ut.cpp
+    fileset_aio_ut.cpp
     sector_map_ut.cpp
 )
 

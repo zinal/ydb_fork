@@ -105,7 +105,12 @@ enum class EIoResult : i64 {
     RemoteIOError = 16,         // aka EREMOTEIO:               GetEvents
     NoSpaceLeft = 17,           // aka ENOSPC:                  GetEvents
     NoDevice = 18,              // aka ENODEV:                  GetEvents
+    QuotaExceeded = 19,         // aka EDQUOT:                  GetEvents
+    ReadOnlyFilesystem = 20,    // aka EROFS:                   GetEvents
+    FileTooBig = 21,            // aka EFBIG:                   GetEvents
 };
+
+class IFileSetControl;
 
 struct TAsyncIoOperationResult {
     IAsyncIoOperation *Operation = nullptr;
@@ -134,6 +139,13 @@ public:
     virtual TString GetPDiskInfo() = 0;
     virtual TFileHandle *GetFileHandle() = 0;
     virtual void OnAsyncIoOperationCompletion(IAsyncIoOperation *op) = 0;
+    // FileSet backends return a control interface; every other backend returns nullptr.
+    virtual IFileSetControl *GetFileSetControl() {
+        return nullptr;
+    }
+    virtual TString GetErrorReason() const {
+        return {};
+    }
 };
 
 std::unique_ptr<IAsyncIoContext> CreateAsyncIoContextReal(const TString &path, ui32 pDiskId, TDeviceMode::TFlags flags);

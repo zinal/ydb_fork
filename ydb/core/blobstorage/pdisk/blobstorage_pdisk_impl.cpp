@@ -1,4 +1,6 @@
 #include "blobstorage_pdisk_impl.h"
+#include "blobstorage_pdisk_fileset.h"
+#include "blobstorage_pdisk_fileset_format.h"
 
 #include "blobstorage_pdisk_chunk_id_formatter.h"
 #include "blobstorage_pdisk_completion_impl.h"
@@ -245,6 +247,27 @@ TCheckDiskFormatResult TPDisk::ReadChunk0Format(ui8* formatSectors, const NPDisk
             isBad[i] = !diskFormat.IsHashOk(FormatSectorSize);
             if (!isBad[i]) {
                 Format.UpgradeFrom(diskFormat);
+                if (IsFileSetFormat(Format)) {
+                    alignas(16) ui8 sectorCopy[FormatSectorSize];
+                    cypher.StartMessage(footer->Nonce);
+                    cypher.Encrypt(sectorCopy, formatSector, FormatSectorSize);
+                    TFileSetLayout layout;
+                    if (!ReadFileSetLayout(sectorCopy, layout)) {
+                        isBad[i] = true;
+                        isBadPresent = true;
+                        continue;
+                    }
+                    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+                        TFileSetGeometry geometry;
+                        geometry.ChunkSize = Format.ChunkSize;
+                        geometry.SystemChunks = layout.SystemChunks;
+                        geometry.LogChunks = layout.LogChunks;
+                        geometry.MetadataChunks = layout.MetadataChunks;
+                        geometry.TotalChunks = Format.DiskSizeChunks();
+                        geometry.SystemFileSize = layout.SystemFileSize;
+                        ctl->SetLayout(geometry);
+                    }
+                }
                 if (Format.IsErasureEncodeUserChunks()) {
                     YDB_LOG_P_LOG(PRI_ERROR, "Read from disk Format has FormatFlagErasureEncodeUserChunks set, but current version of PDisk can't work with it",
                         {"marker", "BPD80"},
@@ -2248,11 +2271,29 @@ void TPDisk::WriteApplyFormatRecord(TDiskFormat format, const TKey &mainKey) {
             Y_VERIFY_S((ui8*)formatMagicEnd - (ui8*)formatBegin <= (intptr_t)sizeof(format), PCtx->PDiskLogPrefix);
             Fill(formatBegin, formatMagicEnd, MagicIncompleteFormat);
         }
-        formatWriter.Write(&format, sizeof(TDiskFormat), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
+        alignas(16) ui8 sector[FormatSectorSize];
+        memset(sector, 0, sizeof(sector));
+        memcpy(sector, &format, sizeof(TDiskFormat));
+        if (IsFileSetFormat(format) || (BlockDevice && BlockDevice->GetFileSetControl())) {
+            TFileSetLayout layout;
+            layout.SystemChunks = format.SystemChunkCount;
+            layout.LogChunks = DefaultFileSetLogChunks(Cfg->ExpectedSlotCount ? Cfg->ExpectedSlotCount : 2);
+            layout.MetadataChunks = 1;
+            layout.SystemFileSize = FileSetSystemFileSize(format);
+            layout.SetHash();
+            WriteFileSetLayout(sector, layout);
+            formatWriter.Write(sector, FormatSectorSize - sizeof(TDataSectorFooter), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
+        } else {
+            formatWriter.Write(&format, sizeof(TDiskFormat), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
+        }
         TSignalEvent doneEvent;
+        EIoResult writeResult = EIoResult::Unknown;
         formatWriter.Flush(TReqId(TReqId::WriteApplyFormatRecordFlush, 0), {},
-                new TCompletionSignal(&doneEvent));
+                new TCompletionSignal(&doneEvent, &writeResult));
         doneEvent.WaitI();
+        if (writeResult != EIoResult::Ok) {
+            ythrow yexception() << "Failed to write format record, result# " << writeResult;
+        }
     }
 
     Format = originalFormat;
@@ -2276,6 +2317,9 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
     format.ChunkSize = physicalChunkSizeBytes
         ? *physicalChunkSizeBytes
         : SystemChunkSize(format, userAccessibleChunkSizeBytes, sectorSizeBytes);
+    if (BlockDevice && BlockDevice->GetFileSetControl()) {
+        format.FormatFlags |= FormatFlagFileSet;
+    }
     format.Guid = diskGuid;
     format.ChunkKey = chunkKey;
     format.LogKey = logKey;
@@ -2293,6 +2337,16 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
     ui64 firstSectorIdx = format.FirstSysLogSectorIdx();
     ui64 endSectorIdx = firstSectorIdx + format.SysLogSectorCount * ReplicationFactor;
     format.SystemChunkCount = (endSectorIdx * format.SectorSize + format.ChunkSize - 1) / format.ChunkSize;
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        TFileSetGeometry geometry;
+        geometry.ChunkSize = format.ChunkSize;
+        geometry.SystemChunks = format.SystemChunkCount;
+        geometry.LogChunks = DefaultFileSetLogChunks(Cfg->ExpectedSlotCount ? Cfg->ExpectedSlotCount : 2);
+        geometry.MetadataChunks = 1;
+        geometry.TotalChunks = format.DiskSizeChunks();
+        geometry.SystemFileSize = FileSetSystemFileSize(format);
+        ctl->SetLayout(geometry);
+    }
     // Check disk size
     {
         ui32 diskSizeChunks = format.DiskSizeChunks();
@@ -2329,6 +2383,22 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
             {"trimSpeedMBps", diskSizeBytes / 1'000'000u / trimDurationSec});
     }
 
+    if (metadata) {
+        const ui64 metadataSize = metadata->size();
+        const ui32 half = format.ChunkSize / (2 * format.SectorSize);
+        const ui32 slotSize = half * format.SectorSize - sizeof(TMetadataHeader);
+        const ui32 numSlotsRequired = Max<ui32>(1, (metadataSize + slotSize - 1) / slotSize);
+        const ui64 requiredBytes = 2 * Cfg->MaxMetadataMegabytes * 1_MB;
+        const ui32 metadataChunks = Max<ui32>(1, (requiredBytes + format.ChunkSize - 1) / format.ChunkSize);
+        const ui32 slotsAvailable = metadataChunks * 2;
+        if (numSlotsRequired > slotsAvailable / 2) {
+            ythrow yexception() << "Metadata does not fit: size# " << metadataSize
+                << " slotsRequired# " << numSlotsRequired
+                << " slotsAvailable# " << slotsAvailable
+                << " chunkSize# " << format.ChunkSize;
+        }
+    }
+
     // Write and apply format record with magic in first bytes
     format.SetFormatInProgress(true);
     format.SetHash();
@@ -2337,7 +2407,9 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
     if (metadata) {
         // Prepare chunks for metadata, if needed.
         InitFormattedMetadata();
-        WriteMetadataSync(std::move(*metadata), format);
+        if (!WriteMetadataSync(std::move(*metadata), format)) {
+            ythrow yexception() << "Failed to write metadata while formatting";
+        }
     }
 
     // Prepare initial SysLogRecord
@@ -2372,6 +2444,12 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
     format.SetFormatInProgress(false);
     format.SetHash();
     WriteApplyFormatRecord(format, mainKey);
+
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        if (ctl->RemoveUnformatted() != 0) {
+            ythrow yexception() << "Failed to delete FileSet unformatted file";
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -3371,7 +3449,7 @@ void TPDisk::TrimAllUntrimmedChunks() {
     }
 
     while (ui32 idx = Keeper.PopUntrimmedFreeChunk()) {
-        BlockDevice->TrimSync(Format.ChunkSize, idx * Format.ChunkSize);
+        BlockDevice->TrimSync(Format.ChunkSize, ui64(idx) * ui64(Format.ChunkSize));
         Y_VERIFY_S(ChunkState[idx].OwnerId == OwnerUnallocated || ChunkState[idx].OwnerId == OwnerUnallocatedTrimmed,
                 PCtx->PDiskLogPrefix << "Unexpected ownerId# " << ui32(ChunkState[idx].OwnerId));
         ChunkState[idx].OwnerId = OwnerUnallocatedTrimmed;

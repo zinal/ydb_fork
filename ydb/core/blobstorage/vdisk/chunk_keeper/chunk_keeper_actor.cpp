@@ -80,6 +80,7 @@ private:
         hFunc(NPDisk::TEvCutLog, Handle)
         hFunc(NPDisk::TEvLogResult, Handle)
         hFunc(TEvListChunks, Handle)
+        hFunc(TEvents::TEvWakeup, HandleRetryAllocate)
         cFunc(TEvents::TEvPoison::EventType, PassAway)
     )
 
@@ -291,6 +292,18 @@ private:
         }, *ActiveRequest);
     }
 
+    void HandleRetryAllocate(TEvents::TEvWakeup::TPtr&) {
+        if (!ActiveRequest) {
+            return;
+        }
+        std::visit(TOverloaded{
+            [&](TRequestAllocate& request) -> void { ProcessRequestAllocate(request); },
+            [&](const TRequestFree&) -> void {},
+            [&](const TRequestCutLog&) -> void {},
+            [&](const std::monostate&) -> void {},
+        }, *ActiveRequest);
+    }
+
     void ProcessRequestAllocate(TRequestAllocate request) {
         YDB_LOG_DEBUG(VDISKP(Ctx.LogCtx->VCtx, "Process allocation request"),
             {"marker", "BSCK09"},
@@ -306,6 +319,13 @@ private:
         YDB_LOG_DEBUG(VDISKP(Ctx.LogCtx->VCtx, "Handle TEvChunkReserveResult"),
             {"marker", "BSCK10"},
             {"ev", ev->Get()->ToString()});
+        if (ev->Get()->Status == NKikimrProto::OUT_OF_SPACE) {
+            YDB_LOG_WARN(VDISKP(Ctx.LogCtx->VCtx, "Chunk reservation refused, retrying"),
+                {"marker", "BSCK21"},
+                {"errorReason", ev->Get()->ErrorReason});
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            return;
+        }
         CHECK_PDISK_RESPONSE(Ctx.LogCtx->VCtx, ev, TActivationContext::AsActorContext());
 
         Y_VERIFY_S(ActiveRequest, VDISKP(Ctx.LogCtx->VCtx, "No ActiveRequest"
