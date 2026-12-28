@@ -61,11 +61,24 @@ void FormatPDisk(TString path, ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 us
     const bool isFileSet = !options.SectorMap && IsFileSetDirectory(path);
     TFormatOptions formatOptions = options;
     if (isFileSet) {
-        if (diskSizeBytes == 0) {
+        if (formatOptions.FileSetLogicalSize) {
+            diskSizeBytes = *formatOptions.FileSetLogicalSize;
+        } else if (diskSizeBytes == 0) {
             diskSizeBytes = 8ull << 30;
         }
         ui32 chunkSizeBytesFileSet = formatOptions.PhysicalChunkSizeBytes.value_or(32u << 20);
-        PrepareFileSetForFormat(path, diskSizeBytes, chunkSizeBytesFileSet, 2, 1, fileSetGeometry);
+        ui32 expectedSlots = 2;
+        ui32 metadataChunks = 1;
+        if (formatOptions.FileSetMetadataSize) {
+            metadataChunks = (*formatOptions.FileSetMetadataSize + chunkSizeBytesFileSet - 1) / chunkSizeBytesFileSet;
+            if (metadataChunks == 0) {
+                metadataChunks = 1;
+            }
+        }
+        PrepareFileSetForFormat(path, diskSizeBytes, chunkSizeBytesFileSet, expectedSlots, metadataChunks, fileSetGeometry);
+        if (formatOptions.FileSetLogPoolChunks) {
+            fileSetGeometry.LogChunks = *formatOptions.FileSetLogPoolChunks;
+        }
         formatOptions.PhysicalChunkSizeBytes = chunkSizeBytesFileSet;
     }
 

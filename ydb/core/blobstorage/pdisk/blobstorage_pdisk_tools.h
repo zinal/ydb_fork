@@ -51,6 +51,9 @@ struct TFormatOptions {
     // the user-accessible size passed to FormatPDisk. Must be a multiple of the sector size and of
     // NPDisk::ChunkSizeAlignment.
     std::optional<ui32> PhysicalChunkSizeBytes = std::nullopt;
+    std::optional<ui64> FileSetLogicalSize = std::nullopt;
+    std::optional<ui32> FileSetLogPoolChunks = std::nullopt;
+    std::optional<ui64> FileSetMetadataSize = std::nullopt;
 };
 
 // Throws yexception in case of errors

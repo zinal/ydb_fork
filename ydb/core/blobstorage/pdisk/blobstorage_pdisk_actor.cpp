@@ -8,6 +8,7 @@
 #include "blobstorage_pdisk_state.h"
 #include "blobstorage_pdisk_thread.h"
 #include "blobstorage_pdisk_tools.h"
+#include "blobstorage_pdisk_fileset.h"
 #include "blobstorage_pdisk_util_cputimer.h"
 #include "blobstorage_pdisk_writer.h"
 
@@ -474,6 +475,30 @@ public:
                         options.EnableSectorEncryption = cfg->FeatureFlags.GetEnablePDiskDataEncryption();
                         if (cfg->PhysicalChunkSize) {
                             options.PhysicalChunkSizeBytes = cfg->PhysicalChunkSize;
+                        }
+                        if (cfg->FileSetLogicalSize) {
+                            options.FileSetLogicalSize = cfg->FileSetLogicalSize;
+                        }
+                        if (cfg->FileSetLogPoolChunks) {
+                            options.FileSetLogPoolChunks = cfg->FileSetLogPoolChunks;
+                        }
+                        if (cfg->FileSetMetadataSize) {
+                            options.FileSetMetadataSize = cfg->FileSetMetadataSize;
+                        }
+
+                        if (IsFileSetDirectory(cfg->GetDevicePath())) {
+                            bool enabled = cfg->FeatureFlags.GetEnableFileSetPDisk();
+                            if (actorSystem->AppData<TAppData>()) {
+                                enabled = actorSystem->AppData<TAppData>()->FeatureFlags.GetEnableFileSetPDisk();
+                            }
+                            if (!enabled) {
+                                TString reason = "FileSet PDisk formatting is disabled; enable feature flag enable_file_set_pdisk";
+                                YDB_LOG_ERROR_CTX(*actorSystem, "Formatting error",
+                                    {"marker", "BSP01"},
+                                    {"what", reason});
+                                actorSystem->Send(pDiskActor, NActors::NewEvent<TEvPDiskFormattingFinished>(false, reason));
+                                return nullptr;
+                            }
                         }
 
                         try {
