@@ -4,10 +4,10 @@ Technical specification, development plan and test plan.
 
 | | |
 |---|---|
-| Status | Revision 4, after three independent design reviews. No code has been written. |
+| Status | Revision 4, after three independent design reviews, plus implementation clarifications in Appendix F. No code has been written. |
 | Code studied | `ydb_fork`, commit `816105563049e2e59be9d2db34d613e106dda27a` (Dec 23, 2026) |
 | Audience | Engineers who know YDB BlobStorage |
-| What changed after the reviews | [Appendix D](#appendix-d-changes-after-the-reviews) for revisions 2 and 3, [Appendix E](#appendix-e-revision-4-remarks-r1-to-r10) for revision 4 |
+| What changed after the reviews | [Appendix D](#appendix-d-changes-after-the-reviews) for revisions 2 and 3, [Appendix E](#appendix-e-revision-4-remarks-r1-to-r10) for revision 4, [Appendix F](#appendix-f-small-installations-review) for the small-installations review |
 
 **How to read the claims.** Statements about today's behaviour carry a tag:
 
@@ -29,6 +29,7 @@ Everything without a tag in Part 1, sections 4 to 15, is a proposal. **v1** mark
 - [Appendix C. Sizing arithmetic](#appendix-c-sizing-arithmetic)
 - [Appendix D. Changes after the reviews](#appendix-d-changes-after-the-reviews)
 - [Appendix E. Revision 4: remarks R1 to R10](#appendix-e-revision-4-remarks-r1-to-r10)
+- [Appendix F. Small-installations review](#appendix-f-small-installations-review)
 
 ---
 
@@ -2103,3 +2104,37 @@ Decisions D1 to D10 are the same. D11 and D12 are new.
 | R8 | | One file (B.7) | Flushes per batch (B.15) | Creation time, effect on log writes (Q14) |
 | R9 | Submit thread, barrier | | | Duration of an `open`, memory, startup time (Q15) |
 | R10 | Log batches, buffers | Flushes per write (B.3) | | Gain for batches larger than one buffer |
+
+# Appendix F. Small-installations review
+
+This appendix answers `fileset-pdisk-small-installations-review.md`. That review did not change revision 4 by itself. The decisions below are the corrections required before the format is frozen or R4 is promised. They do not replace D1 to D12.
+
+## F.1 Decisions
+
+| Remark | Result | Decision |
+|---|---|---|
+| Quota examples in §§10.2–10.4 | Accepted | Usable space must stay **strictly above** the YELLOW boundary. Examples, U12 and QT1 use `free > Y(P)`, owner weights, unspent static reserve and the damped pool. A quota or BSC colour is not a synchronous write barrier. |
+| **A** Durable deletion | Accepted | A chunk file is unlinked, wiped or reused only after both: no recoverable owner, and no live I/O, open or pin from the old incarnation. `KillOwner` / `ForceDeleteChunk` wait for the SysLog restore point. A crash on either side of that restore point must replay without a missing file. |
+| **B** Logical log exhaustion | Accepted | Physical reservation of the `log` file does not make a full log safe. Reserve space for an accepted record **before** mutating commit or deletion state, or roll the mutation back. Records that advance `FirstLsnToKeep` or delete chunks must still be writable at the margin. `L ≥ 8` is not enough: validate `L` against cut parameters and active owners. `L = 8` with `b = 3` is rejected. |
+| **C** Startup durability | Accepted | File size is not proof of durability. Surviving free files and `data/` are synced, or discarded and recreated, before reuse. Geometry and fixed files are checked before SysLog replay. Unexplained holes in fixed or owned files refuse the start. Format and layout are taken from the same replica; repair waits until validation, and never runs in read-only mode. |
+| **D** Directory ownership | Accepted | One exclusive lock is taken before validation or destruction and held across format, re-encryption and metadata hand-off. Ambiguous reads never start cleanup. The half-slot metadata limit applies to every update. `disk format` does not silently obliterate. F8 restores configuration, not the data of a one-node `none` group. |
+| **E** Reserved vs granted | Accepted | Admission charges `P`. A grant uses only durable READY files. `growth` is a forecast. Creating, retiring, WIPING and unreclaimed files stay charged. Broker grants use a versioned sample. Zero free counts use checked comparisons. |
+| **F** Compaction capacity | Accepted | Twelve READY files are not twelve chunks of compaction capacity. A planned job that needs more chunks than remain above the floor waits or fails deterministically. S1 states the READY precondition. After depletion, data stay readable and writes resume after space is freed. |
+| **G** Descriptors and recovery | Accepted | A delayed open counts against the chunk lifetime and checks the incarnation. For the first bounded profile, keep every needed file open if the configured bound fits, and refuse a configuration that cannot. Shred and WIPING never run together on one index. |
+| **H** Failure classification | Accepted | Classify by operation. `ENOSPC`/`EDQUOT` while preparing unissued space withhold that file and stop growth. A fatal sync fails the device and publishes none of the batch. A failed write to an owned chunk, log, SysLog or metadata is an I/O error, not a refused reservation. |
+| Smaller implementation plan | Accepted as order, not as a change of R1–R3 | Keep the directory design. Use a bounded profile as an internal milestone: one capacity source, fixed geometry, files kept open, no weighted sharing and no fd eviction at first. Do not publish an intermediate on-disk format. P1 includes range enforcement, metadata placement and the format flag. |
+| 8 GiB `mirror-3-dc` experiment | Accepted as the first feasibility check | Before freezing the format, measure the current file backend, then the earliest FileSet prototype, on three nodes with 8 GiB per node shared by three PDisks and 1 GiB of live data. If 32 MiB chunks miss the budget, test 16 MiB under the same limit. |
+
+## F.2 Implementation order after this review
+
+1. Finish independently reviewable P0 fixes and measurements, including the 8 GiB experiment on the current file backend.
+2. Make P1 self-consistent: layout, range checks, metadata placement, directory lock, startup geometry, format flag off by default.
+3. Implement allocation, deletion barriers, log admission and recovery together.
+4. Add shared-space accounting and the emergency reserve before promising a full-filesystem run.
+5. Keep NodeWarden, VDisk refusal handling and observability as small hooks. Do not change DSProxy or BSC unless a test shows a need.
+
+P0.9 remains required for FileSet. Changing the log refusal policy of every block device is not required to land the FileSet format; that shared change stays independently reviewable.
+
+## F.3 What stays open
+
+The 8 GiB experiment is a target, not a demonstrated capacity. Q2 (16 MiB chunks), Q12 to Q15, and long-outage capacity stay open until measured. A fully allocated regular file remains the smaller alternative when the operator can reserve the whole size and does not need to return space.
