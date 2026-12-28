@@ -426,6 +426,40 @@ headroom. This does not by itself qualify file-backed production deployments.
 Extend P0.3 and L3/L5/L13. A one-hour latency test and an idle cluster do not
 answer whether reclamation pays for the permanent floor.
 
+### Primary acceptance experiment: three-node `mirror-3-dc`, 8 GiB per node
+
+Make this the first feasibility check in P0.3, **before full implementation**.
+Use the current file backend to measure VDisk footprint and log demand, then
+repeat on the earliest FileSet prototype with shared-space accounting. Only
+the prototype can demonstrate reclamation and safe operation within the limit.
+
+* **Layout:** three nodes, one realm per node. Each node has one independent
+  **8 GiB filesystem shared by three PDisks**, each configured for 10 GiB
+  logical capacity. Use nine PDisks in total, with one static and one database
+  VDisk on each. Include service files and reserves in the 8 GiB budget.
+* **Workload:** load **1 GiB of live user data across the cluster**, before
+  replication. Overwrite existing keys continuously at 1 and 10 updates/s
+  in separate runs, keeping the live size constant. Observe at least three
+  log cuts and compactions, restart one node under load, let it catch up and
+  verify the latest acknowledged values against the workload's reference data.
+* **Pass criteria:** the cluster bootstraps and reaches the target on all
+  three filesystems without reducing reserves or adding storage. Writes
+  continue without space refusals or terminal disk errors, compaction and
+  log cutting keep making progress, and redundancy is restored without manual
+  cleanup. Record peak and settled usage, minimum free blocks and worst space
+  colour **per node and PDisk**; a cluster average can hide a full node.
+
+**This is a target, not a demonstrated capacity.** With 32 MiB chunks the
+§10.2 model needs about `ceil(1024 × 3 × 2.5 / (9 × 32)) = 27` data chunks
+per PDisk in normal operation. Adding 24 for the VDisk floors and 17 to stay
+above YELLOW gives 68 per PDisk. With about 577 MiB of fixed files per PDisk
+and 512 MiB reserved per filesystem, that is **8.56 GiB per node** before
+filesystem overhead. If the default profile falls short, report the limiting
+resource and test the 16 MiB candidate (Q2) under the same 8 GiB limit before
+freezing the format. A brief restart does not establish long-outage capacity.
+
+### Additional comparisons
+
 * On the same build, filesystem and device, compare the current sparse file,
   a fully allocated file, then the prototype. Hold **physical** chunk size,
   slots, flags, redundancy and durability constant where possible. Include
