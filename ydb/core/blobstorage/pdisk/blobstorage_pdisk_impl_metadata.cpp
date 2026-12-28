@@ -315,13 +315,29 @@ namespace NKikimr::NPDisk {
             const ui64 requiredBytes = 2 * Cfg->MaxMetadataMegabytes * 1_MB; // double the number because we have to store old and current meta
 
             // allocate more metadata chunks to satisfy config requirements
-            size_t chunkIdx = ChunkState.size();
-            while (chunkIdx > 0 && metadataBytes < requiredBytes) {
-                if (TChunkState& state = ChunkState[--chunkIdx]; !IsOwnerAllocated(state.OwnerId)) {
-                    state.OwnerId = OwnerMetadata;
-                    state.CommitState = TChunkState::DATA_RESERVED;
-                    metadataChunks.push_back(chunkIdx);
-                    metadataBytes += chunkSize;
+            if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+                const auto& geometry = ctl->GetGeometry();
+                const ui32 metaBegin = geometry.SystemChunks + geometry.LogChunks;
+                const ui32 metaEnd = metaBegin + geometry.MetadataChunks;
+                for (ui32 chunkIdx = metaBegin; chunkIdx < metaEnd && chunkIdx < ChunkState.size(); ++chunkIdx) {
+                    if (TChunkState& state = ChunkState[chunkIdx]; !IsOwnerAllocated(state.OwnerId) || state.OwnerId == OwnerMetadata) {
+                        state.OwnerId = OwnerMetadata;
+                        state.CommitState = TChunkState::DATA_RESERVED;
+                        if (Find(metadataChunks.begin(), metadataChunks.end(), chunkIdx) == metadataChunks.end()) {
+                            metadataChunks.push_back(chunkIdx);
+                            metadataBytes += chunkSize;
+                        }
+                    }
+                }
+            } else {
+                size_t chunkIdx = ChunkState.size();
+                while (chunkIdx > 0 && metadataBytes < requiredBytes) {
+                    if (TChunkState& state = ChunkState[--chunkIdx]; !IsOwnerAllocated(state.OwnerId)) {
+                        state.OwnerId = OwnerMetadata;
+                        state.CommitState = TChunkState::DATA_RESERVED;
+                        metadataChunks.push_back(chunkIdx);
+                        metadataBytes += chunkSize;
+                    }
                 }
             }
         }

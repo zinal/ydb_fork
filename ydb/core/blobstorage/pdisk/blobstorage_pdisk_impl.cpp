@@ -362,7 +362,12 @@ bool TPDisk::CheckFormatComplete() {
 
 void TPDisk::InitFreeChunks() {
     TGuard<TMutex> guard(StateMutex);
-    for (ui32 i = 0; i < ChunkState.size(); ++i) {
+    ui32 firstUserChunk = 0;
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        const auto& geometry = ctl->GetGeometry();
+        firstUserChunk = geometry.SystemChunks + geometry.LogChunks + geometry.MetadataChunks;
+    }
+    for (ui32 i = firstUserChunk; i < ChunkState.size(); ++i) {
         if (ChunkState[i].OwnerId == OwnerUnallocated) {
             Keeper.InitialPushFree(i);
         } else if (ChunkState[i].OwnerId == OwnerUnallocatedTrimmed) {

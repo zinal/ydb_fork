@@ -261,6 +261,10 @@ public:
         return SyncDir();
     }
 
+    const TFileSetGeometry& GetGeometry() const override {
+        return Geometry;
+    }
+
     void SetLayout(const TFileSetGeometry& geometry) override {
         Geometry = geometry;
         Mode = EMode::Formatted;
