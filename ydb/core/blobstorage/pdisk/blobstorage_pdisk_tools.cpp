@@ -220,6 +220,41 @@ bool ReadPDiskFormatInfo(const TString &path, const NPDisk::TMainKey &mainKey, T
             }
         }
 
+        if (isOk && NPDisk::IsFileSetFormat(format)) {
+            NPDisk::TFileSetLayout layout;
+            bool layoutOk = false;
+            for (ui32 recordIdx = 0; recordIdx < NPDisk::ReplicationFactor; ++recordIdx) {
+                ui64 recordSectorOffset = recordIdx * NPDisk::FormatSectorSize;
+                ui8 *formatSector = formatRaw->Data() + recordSectorOffset;
+                NPDisk::TDataSectorFooter *footer = (NPDisk::TDataSectorFooter*)
+                    (formatSector + NPDisk::FormatSectorSize - sizeof(NPDisk::TDataSectorFooter));
+                cypher.StartMessage(footer->Nonce);
+                alignas(16) ui8 sectorCopy[NPDisk::FormatSectorSize];
+                cypher.Encrypt(sectorCopy, formatSector, NPDisk::FormatSectorSize - sizeof(NPDisk::TDataSectorFooter));
+                if (ReadFileSetLayout(sectorCopy, layout)) {
+                    layoutOk = true;
+                    break;
+                }
+            }
+            if (!layoutOk) {
+                outInfo.ErrorReason = "FileSet layout record is missing or invalid";
+                return false;
+            }
+            if (auto* ctl = blockDevice->GetFileSetControl()) {
+                NPDisk::TFileSetGeometry geometry;
+                geometry.ChunkSize = format.ChunkSize;
+                geometry.SystemChunks = layout.SystemChunks;
+                geometry.LogChunks = layout.LogChunks;
+                geometry.MetadataChunks = layout.MetadataChunks;
+                geometry.TotalChunks = format.DiskSizeChunks();
+                geometry.SystemFileSize = layout.SystemFileSize;
+                if (TString layoutError = ctl->ValidateLayout(geometry)) {
+                    outInfo.ErrorReason = layoutError;
+                    return false;
+                }
+            }
+        }
+
         if (isOk) {
             outInfo.Version = format.Version;
             outInfo.DiskSize = format.DiskSize;

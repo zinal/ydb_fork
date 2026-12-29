@@ -140,23 +140,38 @@ public:
         constexpr ui32 maxExtents = 256;
         TVector<char> buf(sizeof(fiemap) + maxExtents * sizeof(fiemap_extent));
         auto* fmap = reinterpret_cast<fiemap*>(buf.data());
-        memset(fmap, 0, buf.size());
-        fmap->fm_start = 0;
-        fmap->fm_length = st.st_size;
-        fmap->fm_flags = FIEMAP_FLAG_SYNC;
-        fmap->fm_extent_count = maxExtents;
-        if (::ioctl(fd, FS_IOC_FIEMAP, fmap) < 0) {
-            return errno;
-        }
         ui64 covered = 0;
-        auto* extents = reinterpret_cast<fiemap_extent*>(fmap + 1);
-        for (ui32 i = 0; i < fmap->fm_mapped_extents; ++i) {
-            covered += extents[i].fe_length;
-            if (extents[i].fe_flags & FIEMAP_EXTENT_SHARED) {
-                shared = true;
+        ui64 start = 0;
+        const ui64 size = st.st_size;
+        while (start < size) {
+            memset(fmap, 0, buf.size());
+            fmap->fm_start = start;
+            fmap->fm_length = size - start;
+            fmap->fm_flags = FIEMAP_FLAG_SYNC;
+            fmap->fm_extent_count = maxExtents;
+            if (::ioctl(fd, FS_IOC_FIEMAP, fmap) < 0) {
+                return errno;
+            }
+            if (fmap->fm_mapped_extents == 0) {
+                break;
+            }
+            auto* extents = reinterpret_cast<fiemap_extent*>(fmap + 1);
+            for (ui32 i = 0; i < fmap->fm_mapped_extents; ++i) {
+                if (extents[i].fe_logical > start) {
+                    hasHole = true;
+                }
+                covered += extents[i].fe_length;
+                start = extents[i].fe_logical + extents[i].fe_length;
+                if (extents[i].fe_flags & FIEMAP_EXTENT_SHARED) {
+                    shared = true;
+                }
+                if (extents[i].fe_flags & FIEMAP_EXTENT_LAST) {
+                    start = size;
+                    break;
+                }
             }
         }
-        hasHole = covered < static_cast<ui64>(st.st_size) || (st.st_blocks * 512ull) < static_cast<ui64>(st.st_size);
+        hasHole = hasHole || covered < size || (st.st_blocks * 512ull) < size;
         return 0;
     }
 

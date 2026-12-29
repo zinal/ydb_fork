@@ -265,6 +265,11 @@ TCheckDiskFormatResult TPDisk::ReadChunk0Format(ui8* formatSectors, const NPDisk
                         geometry.MetadataChunks = layout.MetadataChunks;
                         geometry.TotalChunks = Format.DiskSizeChunks();
                         geometry.SystemFileSize = layout.SystemFileSize;
+                        if (TString layoutError = ctl->ValidateLayout(geometry)) {
+                            isBad[i] = true;
+                            isBadPresent = true;
+                            continue;
+                        }
                         ctl->SetLayout(geometry);
                     }
                 }

@@ -4,6 +4,7 @@
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <util/generic/hash.h>
+#include <util/string/builder.h>
 #include <util/system/file.h>
 #include <util/system/mutex.h>
 
@@ -263,6 +264,58 @@ public:
 
     const TFileSetGeometry& GetGeometry() const override {
         return Geometry;
+    }
+
+    TString ValidateLayout(const TFileSetGeometry& geometry) override {
+        if (!geometry.ChunkSize || !geometry.SystemChunks || !geometry.LogChunks || !geometry.MetadataChunks) {
+            return "FileSet geometry is incomplete";
+        }
+        if (geometry.LogChunks < 8) {
+            return TStringBuilder() << "FileSet log pool is too small: " << geometry.LogChunks;
+        }
+        if (geometry.TotalChunks < geometry.SystemChunks + geometry.LogChunks + geometry.MetadataChunks + 64) {
+            return "FileSet logical size is below the minimum chunk count";
+        }
+        if (geometry.SystemFileSize != ui64(geometry.SystemChunks) * geometry.ChunkSize) {
+            return "FileSet system file size does not match the layout";
+        }
+        auto checkFixed = [&](const TString& name, ui64 expected) -> TString {
+            struct stat st;
+            if (Ops.Stat(Path + "/" + name, st) != 0) {
+                return TStringBuilder() << "FileSet file is missing: " << name;
+            }
+            if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+                return TStringBuilder() << "FileSet file has an unexpected type or link count: " << name;
+            }
+            if (ui64(st.st_size) != expected) {
+                return TStringBuilder() << "FileSet file has the wrong size: " << name;
+            }
+            int fd = -1;
+            if (int err = Ops.Open(Path + "/" + name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0, fd)) {
+                return TStringBuilder() << "Cannot open FileSet file " << name << ", errno# " << err;
+            }
+            bool hasHole = false;
+            bool shared = false;
+            int err = Ops.Fiemap(fd, hasHole, shared);
+            Ops.Close(fd);
+            if (err) {
+                return TStringBuilder() << "Cannot inspect FileSet file " << name << ", errno# " << err;
+            }
+            if (hasHole) {
+                return TStringBuilder() << "FileSet file has an unexplained hole: " << name;
+            }
+            return {};
+        };
+        if (TString err = checkFixed("system", geometry.SystemFileSize)) {
+            return err;
+        }
+        if (TString err = checkFixed("metadata", ui64(geometry.MetadataChunks) * geometry.ChunkSize)) {
+            return err;
+        }
+        if (TString err = checkFixed("log", ui64(geometry.LogChunks) * geometry.ChunkSize)) {
+            return err;
+        }
+        return {};
     }
 
     void SetLayout(const TFileSetGeometry& geometry) override {

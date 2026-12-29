@@ -6,6 +6,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/folder/path.h>
+#include <util/system/file.h>
 #include <util/system/fs.h>
 
 namespace NKikimr {
@@ -56,6 +57,19 @@ Y_UNIT_TEST_SUITE(TPDiskFileSet) {
         UNIT_ASSERT(info.FormatFlags.Contains("FormatFlagFileSet"));
         UNIT_ASSERT_VALUES_EQUAL(info.DiskGuid, context.TestCtx.PDiskGuid);
         UNIT_ASSERT_VALUES_EQUAL(info.RawChunkSizeBytes, 32u << 20);
+    }
+
+    Y_UNIT_TEST(TruncatedSystemRefusesFormatInfo) {
+        TActorTestContext context(FileSetSettings());
+        TString systemPath = context.TestCtx.Path + "/system";
+        UNIT_ASSERT(NFs::Exists(systemPath));
+        TFile file(systemPath, OpenExisting | RdWr);
+        file.Resize(4096);
+        file.Close();
+
+        TPDiskInfo info;
+        NPDisk::TMainKey mainKey{.Keys = {NPDisk::YdbDefaultPDiskSequence}, .IsInitialized = true};
+        UNIT_ASSERT(!ReadPDiskFormatInfo(context.TestCtx.Path, mainKey, info, false));
     }
 
     Y_UNIT_TEST(ObliterateLeavesReadableUnformatted) {

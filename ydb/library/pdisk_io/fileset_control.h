@@ -26,6 +26,7 @@ public:
     virtual int RemoveUnformatted() = 0;
     virtual void SetLayout(const TFileSetGeometry& geometry) = 0;
     virtual const TFileSetGeometry& GetGeometry() const = 0;
+    virtual TString ValidateLayout(const TFileSetGeometry& geometry) = 0;
     virtual void AttachChunk(ui32 chunkIdx, TFileHandle fd) = 0;
     virtual void DetachChunk(ui32 chunkIdx, std::function<void()> onClosed) = 0;
     virtual bool PinChunk(ui32 chunkIdx) = 0;
