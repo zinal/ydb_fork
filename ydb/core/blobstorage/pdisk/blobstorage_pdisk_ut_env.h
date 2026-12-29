@@ -33,6 +33,7 @@ public:
         bool SuppressCompatibilityCheck = false;
         TString UsePath = {}; // If set, use this path instead of a one in a temp dir
         bool UseSectorMap = true; // If set, use sector map instead of a file
+        bool UseFileSet = false; // If set, use a FileSet directory instead of a file
         TAutoPtr<TLogBackend> LogBackend = nullptr;
         bool ReadOnly = false;
         bool InitiallyZeroed = false; // Only for sector map. Zero first 1MiB on start.
@@ -116,6 +117,10 @@ public:
         pDiskConfig->FeatureFlags.SetEnablePDiskLogForSmallDisks(false);
         pDiskConfig->FeatureFlags.SetEnablePDiskSpaceColorOverride(Settings.EnablePDiskSpaceColorOverride);
         pDiskConfig->FeatureFlags.SetEnableTightPDiskSpaceColors(Settings.EnableTightPDiskSpaceColors);
+        pDiskConfig->FeatureFlags.SetEnableFileSetPDisk(Settings.UseFileSet);
+        if (Settings.UseFileSet && Settings.DiskSize) {
+            pDiskConfig->FileSetLogicalSize = Settings.DiskSize;
+        }
         pDiskConfig->ReadOnly = Settings.ReadOnly;
         pDiskConfig->PlainDataChunks = Settings.PlainDataChunks;
         pDiskConfig->NonceRandNum = Settings.NonceRandNum;
@@ -125,7 +130,7 @@ public:
 
     TActorTestContext(TSettings settings)
         : Runtime(new TTestActorRuntime(1, 1, true, settings.UseRdmaAllocator))
-        , TestCtx(settings.UseSectorMap, settings.DiskMode, settings.DiskSize, settings.UsePath)
+        , TestCtx(settings.UseSectorMap && !settings.UseFileSet, settings.DiskMode, settings.DiskSize, settings.UsePath, settings.UseFileSet)
         , Settings(settings)
     {
         auto appData = MakeHolder<TAppData>(0, 0, 0, 0, TMap<TString, ui32>(), nullptr, nullptr, nullptr, nullptr);

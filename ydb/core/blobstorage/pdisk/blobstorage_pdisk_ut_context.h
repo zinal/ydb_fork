@@ -16,7 +16,7 @@ public:
     TString Path;
 
     using EDiskMode = NPDisk::NSectorMap::EDiskMode;
-    TTestContext(bool useSectorMap, EDiskMode diskMode = EDiskMode::DM_NONE, ui64 diskSize = 0, const TString& usePath = {});
+    TTestContext(bool useSectorMap, EDiskMode diskMode = EDiskMode::DM_NONE, ui64 diskSize = 0, const TString& usePath = {}, bool useFileSet = false);
 
     const char *GetDir() {
         return TempDir ? TempDir->Name().c_str() : nullptr;

@@ -250,7 +250,7 @@ TCheckDiskFormatResult TPDisk::ReadChunk0Format(ui8* formatSectors, const NPDisk
                 if (IsFileSetFormat(Format)) {
                     alignas(16) ui8 sectorCopy[FormatSectorSize];
                     cypher.StartMessage(footer->Nonce);
-                    cypher.Encrypt(sectorCopy, formatSector, FormatSectorSize);
+                    cypher.Encrypt(sectorCopy, formatSector, FormatSectorSize - sizeof(TDataSectorFooter));
                     TFileSetLayout layout;
                     if (!ReadFileSetLayout(sectorCopy, layout)) {
                         isBad[i] = true;
@@ -2287,7 +2287,7 @@ void TPDisk::WriteApplyFormatRecord(TDiskFormat format, const TKey &mainKey) {
             layout.SystemFileSize = FileSetSystemFileSize(format);
             layout.SetHash();
             WriteFileSetLayout(sector, layout);
-            formatWriter.Write(sector, FormatSectorSize - sizeof(TDataSectorFooter), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
+            formatWriter.Write(sector, Format.SectorPayloadSize(), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
         } else {
             formatWriter.Write(&format, sizeof(TDiskFormat), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
         }
