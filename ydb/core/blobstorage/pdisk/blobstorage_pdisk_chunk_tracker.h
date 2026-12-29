@@ -369,7 +369,7 @@ public:
         // the end of Reset instead, once it is known how much of that pool is free, and it follows the static group
         // owners from there on.
         i64 staticLog = 0;
-        if (params.SeparateCommonLog && HasStaticGroupOwners(params)) {
+        if (params.SeparateCommonLog && (HasStaticGroupOwners(params) || params.AlwaysReserveStaticLog)) {
             staticLog = params.CommonStaticLogChunks;
         }
         unappropriated += GlobalQuota->AddSystemOwner(OwnerCommonStaticLog, staticLog, "Common Log Static Group Bonus");

@@ -669,6 +669,15 @@ namespace NKikimr::NPDisk {
                 const ui64 metadataSize = write.Metadata.size();
                 const ui32 slotSize = Format.ChunkSize / (2 * Format.SectorSize) * Format.SectorSize - sizeof(TMetadataHeader);
                 const ui32 numSlotsRequired = Max<ui32>(1, (metadataSize + slotSize - 1) / slotSize);
+                if (BlockDevice && BlockDevice->GetFileSetControl() && numSlotsRequired > formatted.Slots.size() / 2) {
+                    if (rejectUnlessAlreadyStored(Format.Guid)) {
+                        YDB_LOG_P_LOG(PRI_ERROR, "ProcessWriteMetadata (formatted): metadata exceeds the half-slot limit",
+                            {"marker", "BPD01"},
+                            {"required", numSlotsRequired},
+                            {"slots", formatted.Slots.size()});
+                    }
+                    return false;
+                }
 
                 // find free slots to store metadata
                 std::vector<NMeta::TSlotKey> freeSlotKeys;

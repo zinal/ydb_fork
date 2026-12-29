@@ -1,5 +1,6 @@
 #include "blobstorage_pdisk_ut_env.h"
 #include "blobstorage_pdisk_fileset.h"
+#include "blobstorage_pdisk_fileset_broker.h"
 #include "blobstorage_pdisk_fileset_format.h"
 #include "blobstorage_pdisk_tools.h"
 
@@ -8,6 +9,10 @@
 #include <util/folder/path.h>
 #include <util/system/file.h>
 #include <util/system/fs.h>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace NKikimr {
 
@@ -47,6 +52,13 @@ Y_UNIT_TEST_SUITE(TPDiskFileSet) {
         UNIT_ASSERT(geometry.LogChunks >= 8);
         UNIT_ASSERT_VALUES_EQUAL(geometry.MetadataChunks, 1u);
         UNIT_ASSERT(geometry.TotalChunks >= geometry.SystemChunks + geometry.LogChunks + geometry.MetadataChunks + 64);
+
+        ui32 readyFiles = 0;
+        TVector<TString> names;
+        TFsPath(context.TestCtx.Path + "/data").ListNames(names);
+        readyFiles = names.size();
+        UNIT_ASSERT(readyFiles >= 12);
+        UNIT_ASSERT(readyFiles <= 16);
     }
 
     Y_UNIT_TEST(FormatInfoReadsLayout) {
@@ -81,6 +93,30 @@ Y_UNIT_TEST_SUITE(TPDiskFileSet) {
         UNIT_ASSERT(!NFs::Exists(path + "/system"));
         ObliterateDisk(path);
         UNIT_ASSERT(NFs::Exists(path + "/unformatted"));
+    }
+
+    Y_UNIT_TEST(DirectoryLockHeldWhileRunning) {
+        TActorTestContext context(FileSetSettings());
+        UNIT_ASSERT(context.GetPDisk());
+        int fd = ::open(context.TestCtx.Path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        UNIT_ASSERT(fd >= 0);
+        UNIT_ASSERT(::flock(fd, LOCK_EX | LOCK_NB) != 0);
+        ::close(fd);
+    }
+
+    Y_UNIT_TEST(BrokerNeverPromisesMoreThanFreeSpace) {
+        UNIT_ASSERT_VALUES_EQUAL(TFilesystemSpaceBroker::Sub(5, 8), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(TFilesystemSpaceBroker::Sub(8, 5), 3u);
+
+        TFilesystemSpaceBroker broker;
+        broker.Register(1, ".", 32u << 20, 64u << 20, 0, 1);
+        broker.Register(2, ".", 16u << 20, 32u << 20, 0, 1);
+        broker.UpdateUsage(1, 1, 2, 0, 20, 0);
+        broker.UpdateUsage(2, 1, 2, 0, 20, 0);
+        auto g1 = broker.GetGrant(1);
+        auto g2 = broker.GetGrant(2);
+        UNIT_ASSERT(g1.Growth + 3 <= 23);
+        UNIT_ASSERT(g2.Growth + 3 <= 23);
     }
 }
 

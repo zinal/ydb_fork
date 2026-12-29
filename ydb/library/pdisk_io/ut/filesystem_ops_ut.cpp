@@ -1,9 +1,16 @@
 #include <ydb/library/pdisk_io/filesystem_ops.h>
 #include <ydb/library/pdisk_io/filesystem_ops_mock.h>
+#include <ydb/library/pdisk_io/fileset_lock.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/folder/dirut.h>
+#include <util/folder/path.h>
+#include <util/system/fs.h>
+
 #include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 using namespace NKikimr::NPDisk;
 
@@ -47,5 +54,33 @@ Y_UNIT_TEST_SUITE(TFilesystemOpsTest) {
         int fd = -1;
         UNIT_ASSERT_VALUES_EQUAL(ops.Open("/fs/chunk", O_CREAT | O_RDWR, 0600, fd), 0);
         UNIT_ASSERT_VALUES_EQUAL(ops.Fallocate(fd, 4096), ENOSPC);
+    }
+
+    Y_UNIT_TEST(DirectoryLockSurvivesNestedAcquire) {
+        TString dir = "./fileset-lock-ut";
+        NFs::RemoveRecursive(dir);
+        MakeDirIfNotExist(dir.c_str(), 0700);
+
+        TString error;
+        UNIT_ASSERT(TFileSetDirectoryLock::Acquire(dir, error));
+        UNIT_ASSERT(TFileSetDirectoryLock::IsHeld(dir));
+        UNIT_ASSERT(TFileSetDirectoryLock::Acquire(dir, error));
+
+        int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        UNIT_ASSERT(fd >= 0);
+        UNIT_ASSERT(::flock(fd, LOCK_EX | LOCK_NB) != 0);
+        ::close(fd);
+
+        TFileSetDirectoryLock::Release(dir);
+        UNIT_ASSERT(TFileSetDirectoryLock::IsHeld(dir));
+        TFileSetDirectoryLock::Release(dir);
+        UNIT_ASSERT(!TFileSetDirectoryLock::IsHeld(dir));
+
+        fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        UNIT_ASSERT(fd >= 0);
+        UNIT_ASSERT_VALUES_EQUAL(::flock(fd, LOCK_EX | LOCK_NB), 0);
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
+        NFs::RemoveRecursive(dir);
     }
 }

@@ -22,6 +22,7 @@
 #include "blobstorage_pdisk_util_countedqueuemanyone.h"
 #include "blobstorage_pdisk_writer.h"
 #include "blobstorage_pdisk_impl_metadata.h"
+#include "blobstorage_pdisk_fileset_ops.h"
 
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/control/lib/immediate_control_board_wrapper.h>
@@ -236,6 +237,9 @@ public:
     // Chunks that are owned by killed owner, but have operations InFlight
     TVector<TChunkIdx> QuarantineChunks;
     TVector<TOwner> QuarantineOwners;
+    THolder<TFileSetOps> FileSetOps;
+    TVector<TChunkIdx> FileSetRetiring;
+    std::atomic<bool> FileSetRestorePointDone{false};
 
 
     TSysLogRecord SysLogRecord; // Current sys log record state, part 1 of 2
@@ -372,6 +376,8 @@ public:
     // moves this owner's retention point forward; it is compared under StateMutex.
     bool PreallocateLogChunks(ui64 headedRecordSize, TOwner owner, ui64 lsn, EOwnerGroupType ownerGroupType,
             bool isAllowedForSpaceRed, ui64 firstLsnToKeep = 0);
+    bool CanPreallocateLogChunks(ui64 headedRecordSize, TOwner owner, EOwnerGroupType ownerGroupType,
+            bool isAllowedForSpaceRed, ui64 firstLsnToKeep = 0);
     bool AllocateLogChunks(ui32 chunksNeeded, ui32 chunksContainingPayload, TOwner owner, ui64 lsn,
             EOwnerGroupType ownerGroupType, bool isAllowedForSpaceRed, ui64 firstLsnToKeep = 0,
             bool allowRestartReserve = false);
@@ -454,7 +460,10 @@ public:
     // StateMutex must be held by the caller.
     void FillFormatContext(NPDisk::TEvYardInitResult &result);
     std::shared_ptr<TChunkNonces> ChunkNonces;
-    void ReturnChunkToFreeList(TOwner owner, TChunkIdx chunkIdx);
+    void ReturnChunkToFreeList(TOwner owner, TChunkIdx chunkIdx, bool waitForRestorePoint = false);
+    void ReleaseFileSetRetiring();
+    void ReleaseFileSetRetiringLocked();
+    bool IsFileSetUserChunk(TChunkIdx chunkIdx) const;
     TFormatContextPtr FormatContextCache; // created on first use; the format does not change afterwards
     bool YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner);
     void AttachSharedUringRouter(const TYardInit& evYardInit, TEvYardInitResult& result);

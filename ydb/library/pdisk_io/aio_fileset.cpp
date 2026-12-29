@@ -1,6 +1,7 @@
 #include "aio_fileset.h"
 #include "aio_completion.h"
 #include "filesystem_ops.h"
+#include "fileset_lock.h"
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <util/generic/hash.h>
@@ -107,6 +108,10 @@ public:
             Ops.Close(DirFd);
             DirFd = -1;
         }
+        if (LockHeld) {
+            TFileSetDirectoryLock::Release(Path);
+            LockHeld = false;
+        }
         return EIoResult::Ok;
     }
 
@@ -166,16 +171,24 @@ public:
         }
         DirFd = fd;
         if (doLock) {
-            if (int err = Ops.Flock(DirFd, LOCK_EX | LOCK_NB)) {
-                LastErrno = err;
-                ErrorReason = "cannot lock FileSet directory";
+            TString lockError;
+            if (!TFileSetDirectoryLock::Acquire(Path, lockError)) {
+                LastErrno = EWOULDBLOCK;
+                ErrorReason = lockError ? lockError : TString("cannot lock FileSet directory");
+                Ops.Close(DirFd);
+                DirFd = -1;
                 return EIoResult::FileLockError;
             }
+            LockHeld = true;
         }
         int rc = io_setup(maxEvents, &IoContext);
         if (rc < 0) {
             LastErrno = -rc;
             ErrorReason = "io_setup failed";
+            if (LockHeld) {
+                TFileSetDirectoryLock::Release(Path);
+                LockHeld = false;
+            }
             return MapErrno(-rc);
         }
         DetectMode();
@@ -420,6 +433,7 @@ private:
     TActorSystem* ActorSystem = nullptr;
     io_context_t IoContext = nullptr;
     int DirFd = -1;
+    bool LockHeld = false;
     int SystemFd = -1;
     int MetadataFd = -1;
     int LogFd = -1;

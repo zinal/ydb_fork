@@ -9,6 +9,7 @@
 #include "blobstorage_pdisk_thread.h"
 #include "blobstorage_pdisk_tools.h"
 #include "blobstorage_pdisk_fileset.h"
+#include <ydb/library/pdisk_io/fileset_lock.h>
 #include "blobstorage_pdisk_util_cputimer.h"
 #include "blobstorage_pdisk_writer.h"
 
@@ -77,6 +78,7 @@ class TPDiskActor : public TActorBootstrapped<TPDiskActor> {
 
     THolder<TPDiskFunctionThread> FormattingThread;
     bool IsFormattingNow = false;
+    bool FileSetLockHeldForHandoff = false;
     std::function<void(bool, TString&)> PendingRestartResponse;
 
     TActorId NodeWhiteboardServiceId;
@@ -216,7 +218,29 @@ public:
         if (FormattingThread) {
             FormattingThread->Join();
         }
+        ReleaseFileSetLockHandoff();
         SecureWipeBuffer((ui8*)MainKey.Keys.data(), sizeof(NPDisk::TKey) * MainKey.Keys.size());
+    }
+
+    void HoldFileSetLockForHandoff() {
+        if (FileSetLockHeldForHandoff || !IsFileSetDirectory(Cfg->GetDevicePath())) {
+            return;
+        }
+        TString error;
+        if (!NPDisk::TFileSetDirectoryLock::Acquire(Cfg->GetDevicePath(), error)) {
+            YDB_LOG_P_LOG(PRI_ERROR, error,
+                {"marker", "BSP01"});
+            return;
+        }
+        FileSetLockHeldForHandoff = true;
+    }
+
+    void ReleaseFileSetLockHandoff() {
+        if (!FileSetLockHeldForHandoff) {
+            return;
+        }
+        NPDisk::TFileSetDirectoryLock::Release(Cfg->GetDevicePath());
+        FileSetLockHeldForHandoff = false;
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -359,6 +383,7 @@ public:
         if (ev->Get()->IsSucceed) {
             PDiskGuid.emplace(Cfg->PDiskGuid);
             StartPDiskThread();
+            ReleaseFileSetLockHandoff();
             YDB_LOG_P_LOG(PRI_WARN, "Device formatting done",
                 {"marker", "BSP01"});
         } else {
@@ -382,6 +407,7 @@ public:
                 {"marker", "BPD01"});
             InitError(str.Str());
         }
+        ReleaseFileSetLockHandoff();
     }
 
     void CheckMagicSector(ui8 *magicData, ui32 magicDataSize) {
@@ -434,6 +460,7 @@ public:
             return;
         }
         // Stop PDiskThread but use PDisk object for creation of http pages
+        HoldFileSetLockForHandoff();
         PDisk->Stop();
         *PDisk->Mon.PDiskDetailedState = TPDiskMon::TPDisk::BootingDeviceFormattingAndTrimming;
         PDisk->ErrorStr = "Magic sector is present on disk, now going to format device";
@@ -532,6 +559,7 @@ public:
     void ReencryptDiskFormat(const TDiskFormat& format, const NPDisk::TKey& newMainKey) {
         IsFormattingNow = true;
         // Stop PDiskThread but use PDisk object for creation of http pages
+        HoldFileSetLockForHandoff();
         PDisk->Stop();
         *PDisk->Mon.PDiskDetailedState = TPDiskMon::TPDisk::BootingReencryptingFormat;
         PDisk->ErrorStr = "Format sectors are encrypted with an old PDisk key, reencryption started";
@@ -588,6 +616,7 @@ public:
         IsFormattingNow = false;
         if (ev->Get()->Success) {
             StartPDiskThread();
+            ReleaseFileSetLockHandoff();
             YDB_LOG_P_LOG(PRI_WARN, "Format chunks reencryption finished",
                 {"marker", "BSP01"});
         } else {
@@ -611,6 +640,7 @@ public:
                 {"marker", "BPD01"});
             InitError(str.Str());
         }
+        ReleaseFileSetLockHandoff();
     }
 
     void InitHandle(TEvReadFormatResult::TPtr &ev) {

@@ -12,6 +12,7 @@
 #include "blobstorage_pdisk_thread.h"
 #include "blobstorage_pdisk_tools.h"
 #include "blobstorage_pdisk_fileset.h"
+#include <ydb/library/pdisk_io/fileset_lock.h>
 #include "blobstorage_pdisk_util_countedqueueoneone.h"
 #include "blobstorage_pdisk_writer.h"
 
@@ -60,6 +61,11 @@ void FormatPDisk(TString path, ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 us
     NPDisk::TFileSetGeometry fileSetGeometry;
     const bool isFileSet = !options.SectorMap && IsFileSetDirectory(path);
     TFormatOptions formatOptions = options;
+    TString fileSetLockError;
+    NPDisk::TFileSetDirectoryLockGuard fileSetLock;
+    if (isFileSet && !fileSetLock.Acquire(path, fileSetLockError)) {
+        ythrow yexception() << fileSetLockError;
+    }
     if (isFileSet) {
         if (formatOptions.FileSetLogicalSize) {
             diskSizeBytes = *formatOptions.FileSetLogicalSize;

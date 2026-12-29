@@ -2,6 +2,7 @@
 
 #include <ydb/library/pdisk_io/aio_fileset.h>
 #include <ydb/library/pdisk_io/filesystem_ops.h>
+#include <ydb/library/pdisk_io/fileset_lock.h>
 
 #include <util/folder/path.h>
 #include <util/system/fs.h>
@@ -84,11 +85,10 @@ void ObliterateFileSet(const TString& path, ui64 metadataSize) {
         ythrow yexception() << "FileSet path is not a directory: " << path.Quote();
     }
 
-    int dirFd = -1;
-    CheckRc(Ops().Open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, dirFd), "open FileSet");
-    if (int err = Ops().Flock(dirFd, LOCK_EX | LOCK_NB)) {
-        Ops().Close(dirFd);
-        ythrow yexception() << "FileSet directory is locked, errno# " << err;
+    TString lockError;
+    TFileSetDirectoryLockGuard lock;
+    if (!lock.Acquire(path, lockError)) {
+        ythrow yexception() << lockError;
     }
 
     TString systemPath = path + "/system";
@@ -130,13 +130,17 @@ void ObliterateFileSet(const TString& path, ui64 metadataSize) {
     CheckRc(Ops().Rename(path + "/unformatted.new", path + "/unformatted"), "rename unformatted");
     SyncPath(dataDir);
     SyncPath(path);
-    Ops().Close(dirFd);
 }
 
 void PrepareFileSetForFormat(const TString& path, ui64 logicalSize, ui32 chunkSize, ui32 expectedSlots,
     ui32 metadataChunks, TFileSetGeometry& geometry)
 {
     CheckFilesystem(path);
+    TString lockError;
+    TFileSetDirectoryLockGuard lock;
+    if (!lock.Acquire(path, lockError)) {
+        ythrow yexception() << lockError;
+    }
     struct stat st;
     if (Ops().Stat(path + "/unformatted", st) != 0) {
         ythrow yexception() << "FileSet directory is not prepared: " << path.Quote();
@@ -183,16 +187,7 @@ void PrepareFileSetForFormat(const TString& path, ui64 logicalSize, ui32 chunkSi
     WriteZerosAndSync(path + "/metadata", ui64(metadataChunks) * chunkSize);
     WriteZerosAndSync(path + "/log", ui64(logChunks) * chunkSize);
 
-    // Phase 1: create every user chunk in advance so the I/O path can use today's semantics.
-    ui32 dataBegin = systemChunks + logChunks + metadataChunks;
-    for (ui32 idx = dataBegin; idx < totalChunks; ++idx) {
-        TString chunkPath = dataDir + "/" + FileSetChunkName(idx);
-        int fd = -1;
-        CheckRc(Ops().Open(chunkPath, O_RDWR | O_CREAT | O_CLOEXEC, 0600, fd), "create chunk");
-        CheckRc(Ops().Fallocate(fd, chunkSize), "fallocate chunk");
-        CheckRc(Ops().Fsync(fd), "fsync chunk");
-        Ops().Close(fd);
-    }
+    // User chunk files are created later as READY files, after the format is durable.
     SyncPath(dataDir);
     SyncPath(path);
 }

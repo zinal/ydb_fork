@@ -24,6 +24,7 @@ protected:
 
     TFreeChunks UntrimmedFreeChunks; // Untrimmed free chunk list for fast deallocation
     TFreeChunks TrimmedFreeChunks; // Trimmed free chunk list for fast allocation
+    TDeque<TChunkIdx> FileSetLogFreeChunks;
 
     TChunkTracker ChunkTracker;
 
@@ -37,6 +38,19 @@ public:
         , TrimmedFreeChunks(Mon.FreeChunks, cfg->SortFreeChunksPerItems)
         , ChunkTracker()
     {}
+
+    void SetFileSetLogRange(ui32 begin, ui32 end) {
+        FileSetLogBegin = begin;
+        FileSetLogEnd = end;
+    }
+
+    bool IsFileSetLogChunk(TChunkIdx chunkIdx) const {
+        return FileSetLogEnd && chunkIdx >= FileSetLogBegin && chunkIdx < FileSetLogEnd;
+    }
+
+    void InitialPushLogFree(TChunkIdx chunkIdx) {
+        FileSetLogFreeChunks.push_back(chunkIdx);
+    }
 
     //
     // Initialization
@@ -120,7 +134,9 @@ public:
 
     TChunkIdx PopOwnerFreeChunk(TOwner owner, TString &outErrorReason) {
         if (ChunkTracker.TryAllocate(owner, 1, outErrorReason)) {
-            TChunkIdx idx = PopFree(outErrorReason);
+            TChunkIdx idx = (FileSetLogEnd && (owner == OwnerSystem || owner == OwnerCommonStaticLog))
+                ? PopLogFree(outErrorReason)
+                : PopFree(outErrorReason);
             if (idx == 0) {
                 ChunkTracker.Release(owner, 1);
             }
@@ -135,7 +151,7 @@ public:
         if (idx) {
             return idx;
         }
-        idx = PopFree(outErrorReason);
+        idx = FileSetLogEnd ? PopLogFree(outErrorReason) : PopFree(outErrorReason);
         if (idx) {
             ChunkTracker.TryAllocateLogRestartReserve(outErrorReason);
         }
@@ -163,7 +179,11 @@ public:
 
     void PushFreeOwnerChunk(TOwner owner, TChunkIdx chunkIdx) {
         Y_VERIFY(chunkIdx != 0);
-        UntrimmedFreeChunks.Push(chunkIdx);
+        if (IsFileSetLogChunk(chunkIdx)) {
+            FileSetLogFreeChunks.push_back(chunkIdx);
+        } else {
+            UntrimmedFreeChunks.Push(chunkIdx);
+        }
         ChunkTracker.Release(owner, 1);
     }
 
@@ -298,6 +318,18 @@ protected:
         return chunkIdx;
     }
 
+    TChunkIdx PopLogFree(TString &outErrorReason) {
+        if (FileSetLogFreeChunks.empty()) {
+            outErrorReason = "Can't pop a FileSet log chunk. Marker# BPK10";
+            return 0;
+        }
+        TChunkIdx chunkIdx = FileSetLogFreeChunks.front();
+        FileSetLogFreeChunks.pop_front();
+        return chunkIdx;
+    }
+
+    ui32 FileSetLogBegin = 0;
+    ui32 FileSetLogEnd = 0;
 };
 
 } // NPDisk

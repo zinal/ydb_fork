@@ -1,6 +1,7 @@
 #include "blobstorage_pdisk_impl.h"
 
 #include "blobstorage_pdisk_completion_impl.h"
+#include "blobstorage_pdisk_fileset_format.h"
 #include "blobstorage_pdisk_logreader.h"
 #include "blobstorage_pdisk_syslogreader.h"
 
@@ -12,6 +13,11 @@
 namespace NKikimr::NPDisk {
 
 void InitializeKeeperLogParams(TKeeperParams& params, const TIntrusivePtr<TPDiskConfig>& cfg, const TDiskFormat& format) {
+    if (IsFileSetFormat(format)) {
+        params.SeparateCommonLog = true;
+        params.AlwaysReserveStaticLog = true;
+        return;
+    }
     if (cfg->FeatureFlags.GetEnablePDiskLogForSmallDisks()) {
         params.SeparateCommonLog = true;
         if (format.DiskSize > SmallDiskSizeLogBoundary) {
@@ -881,6 +887,32 @@ void TPDisk::WriteSysLogRestorePoint(TCompletionAction *action, TReqId reqId, NW
         SysLogger->LogDataPart(&ownersSizeInUnitsInfo[0], ownersSizeInUnitsInfoSize, reqId, traceId);
     }
     SysLogger->TerminateLog(reqId, traceId);
+    if (BlockDevice && BlockDevice->GetFileSetControl()) {
+        class TFileSetRetireCompletion : public TCompletionAction {
+        public:
+            TFileSetRetireCompletion(TPDisk* pdisk, TCompletionAction* inner)
+                : PDisk(pdisk)
+                , Inner(inner)
+            {}
+            void Exec(TActorSystem* actorSystem) override {
+                PDisk->FileSetRestorePointDone.store(true);
+                if (Inner) {
+                    Inner->Exec(actorSystem);
+                }
+                delete this;
+            }
+            void Release(TActorSystem* actorSystem) override {
+                if (Inner) {
+                    Inner->Release(actorSystem);
+                }
+                delete this;
+            }
+        private:
+            TPDisk* PDisk;
+            TCompletionAction* Inner;
+        };
+        action = new TFileSetRetireCompletion(this, action);
+    }
     SysLogger->Flush(reqId, traceId, action);
 
     ui64 endSectorIdx = SysLogger->SectorIdx;
@@ -933,7 +965,20 @@ void TPDisk::ProcessLogWriteBatch(TVector<TLogWrite*> logWrites, TVector<TLogWri
         TStringStream errorReason;
         NKikimrProto::EReplyStatus status = ValidateRequest(logCommit);
         if (status == NKikimrProto::OK) {
-            status = BeforeLoggingCommitRecord(*logCommit, errorReason);
+            ui64 payloadSize = logCommit->Data.size();
+            ui64 commitSize = (sizeof(ui32) + sizeof(ui64)) * logCommit->CommitRecord.CommitChunks.size() +
+                sizeof(ui32) * logCommit->CommitRecord.DeleteChunks.size() +
+                (TPDisk::IS_SHRED_ENABLED ? sizeof(ui32) * logCommit->CommitRecord.DirtyChunks.size() : 0) +
+                sizeof(NPDisk::TCommitRecordFooter);
+            ui64 headedRecordSize = payloadSize + commitSize + sizeof(TFirstLogPageHeader);
+            bool isAllowedForSpaceRed = logCommit->CommitRecord.DeleteChunks.size() > 0;
+            if (!CanPreallocateLogChunks(headedRecordSize, logCommit->Owner, logCommit->OwnerGroupType,
+                    isAllowedForSpaceRed, logCommit->CommitRecord.FirstLsnToKeep)) {
+                status = NKikimrProto::OUT_OF_SPACE;
+                errorReason << "Can't preallocate log chunks before commit state change";
+            } else {
+                status = BeforeLoggingCommitRecord(*logCommit, errorReason);
+            }
         } else {
             PrintValidationError(logCommit, errorReason);
         }
@@ -979,6 +1024,38 @@ void TPDisk::ProcessLogWriteBatch(TVector<TLogWrite*> logWrites, TVector<TLogWri
     TryTrimChunk(false, 0);
 
     Mon.LogOperationSizeBytes.Increment(logOperationSizeBytes);
+}
+
+bool TPDisk::CanPreallocateLogChunks(ui64 headedRecordSize, TOwner owner, EOwnerGroupType ownerGroupType,
+        bool isAllowedForSpaceRed, ui64 firstLsnToKeep) {
+    ui32 additionalChunksNeeded = 0;
+    if (CommonLogger->SectorBytesFree < headedRecordSize + sizeof(TFirstLogPageHeader)) {
+        ui64 additionalDataSize = headedRecordSize + sizeof(TFirstLogPageHeader) -
+            CommonLogger->SectorBytesFree;
+        ui64 logPayloadPerSector = Format.SectorPayloadSize() - sizeof(TLogPageHeader);
+        ui64 additionalPayloadSectors = (additionalDataSize + logPayloadPerSector - 1) / logPayloadPerSector;
+        ui64 usableSectorsPerLogChunk = UsableSectorsPerLogChunk();
+        ui64 sectorsUnusedPayload = usableSectorsPerLogChunk - CommonLogger->SectorIdx - 1;
+        if (sectorsUnusedPayload <= additionalPayloadSectors) {
+            ui64 extrachunkSectors = additionalPayloadSectors - sectorsUnusedPayload;
+            ui64 chunkPayloadSectors = usableSectorsPerLogChunk;
+            additionalChunksNeeded = (ui32)((extrachunkSectors + chunkPayloadSectors - 1) / chunkPayloadSectors);
+        }
+    }
+    if (!isAllowedForSpaceRed && firstLsnToKeep) {
+        isAllowedForSpaceRed = firstLsnToKeep > OwnerData[owner].CurrentFirstLsnToKeep;
+    }
+    TOwner keeperOwner = (ownerGroupType == EOwnerGroupType::Dynamic ? OwnerSystem : OwnerCommonStaticLog);
+    using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
+    double occupancy;
+    TColor::E color = Keeper.EstimateSpaceColor(keeperOwner, additionalChunksNeeded, &occupancy);
+    if ((color >= TColor::RED && !isAllowedForSpaceRed) || color == TColor::BLACK) {
+        return false;
+    }
+    if (Keeper.FileSetLogEnd && Keeper.FileSetLogFreeChunks.size() < additionalChunksNeeded) {
+        return false;
+    }
+    return true;
 }
 
 bool TPDisk::PreallocateLogChunks(ui64 headedRecordSize, TOwner owner, ui64 lsn, EOwnerGroupType ownerGroupType,
@@ -1072,6 +1149,10 @@ bool TPDisk::AllocateLogChunks(ui32 chunksNeeded, ui32 chunksContainingPayload, 
             ? Keeper.PopOwnerFreeChunkForRestart(keeperOwner, errorReason)
             : Keeper.PopOwnerFreeChunk(keeperOwner, errorReason);
         Y_VERIFY_S(chunkIdx, PCtx->PDiskLogPrefix << "errorReason# " << errorReason);
+        if (Keeper.FileSetLogEnd) {
+            Y_VERIFY_S(Keeper.IsFileSetLogChunk(chunkIdx), PCtx->PDiskLogPrefix
+                    << "FileSet log allocation left the log pool, chunkIdx# " << chunkIdx);
+        }
         Y_VERIFY_S(ChunkState[chunkIdx].OwnerId == OwnerUnallocated ||
                 ChunkState[chunkIdx].OwnerId == OwnerUnallocatedTrimmed, PCtx->PDiskLogPrefix <<
                 "Unexpected ownerId# " << ui32(ChunkState[chunkIdx].OwnerId));
@@ -1395,6 +1476,10 @@ bool TPDisk::ValidateCommitChunk(ui32 chunkIdx, TOwner owner, TStringStream& out
             {"marker", "BPD01"});
         return false;
     }
+    if (!IsFileSetUserChunk(chunkIdx) && BlockDevice && BlockDevice->GetFileSetControl()) {
+        outErrorReason << "Can't commit a FileSet service chunkIdx# " << chunkIdx;
+        return false;
+    }
     if (ChunkState[chunkIdx].OwnerId != owner) {
         outErrorReason << PCtx->PDiskLogPrefix
             << "Can't commit chunkIdx# " << chunkIdx
@@ -1501,7 +1586,7 @@ void TPDisk::DeleteChunk(ui32 chunkIdx, TOwner owner) {
         break;
     case TChunkState::DATA_RESERVED_DELETE_IN_PROGRESS:
         [[fallthrough]];
-    case TChunkState::DATA_COMMITTED_DELETE_IN_PROGRESS:
+    case TChunkState::DATA_COMMITTED_DELETE_IN_PROGRESS: {
         Y_VERIFY_S(state.CommitsInProgress == 0, PCtx->PDiskLogPrefix
                 << " chunkIdx# " << chunkIdx << " state# " << state.ToString());
         YDB_LOG_P_LOG(PRI_INFO, "Chunk is deleted",
@@ -1510,10 +1595,12 @@ void TPDisk::DeleteChunk(ui32 chunkIdx, TOwner owner) {
             {"oldOwner", (ui32)state.OwnerId},
             {"newOwner", (ui32)OwnerUnallocated});
         Y_VERIFY_S(state.OwnerId == owner, PCtx->PDiskLogPrefix); // TODO DELETE
+        const bool waitForRestorePoint = state.CommitState == TChunkState::DATA_COMMITTED_DELETE_IN_PROGRESS;
         state.OwnerId = OwnerUnallocated;
         state.CommitState = TChunkState::FREE;
-        ReturnChunkToFreeList(owner, chunkIdx);
+        ReturnChunkToFreeList(owner, chunkIdx, waitForRestorePoint);
         break;
+    }
     case TChunkState::DATA_COMMITTED_DELETE_ON_QUARANTINE:
         // Mark chunk as quarantine, so it will be released through default quarantine way
         Y_VERIFY_S(state.OwnerId == owner, PCtx->PDiskLogPrefix); // TODO DELETE
@@ -1797,6 +1884,14 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                 params.CommonLogSize = LogChunks.size();
 
                 InitializeKeeperLogParams(params, Cfg, Format);
+                if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+                    const ui32 logChunks = ctl->GetGeometry().LogChunks;
+                    params.CommonStaticLogChunks = Max<ui32>(3, logChunks / 8);
+                    params.MaxCommonLogChunks = logChunks > params.CommonStaticLogChunks
+                        ? logChunks - params.CommonStaticLogChunks
+                        : 0;
+                    params.TightSpaceColorFloors = true;
+                }
 
                 params.SpaceColorBorder = GetColorBorderIcb();
                 StaticGroupChunkReservePerMilleCached = StaticGroupChunkReservePerMille;

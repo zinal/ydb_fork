@@ -14,6 +14,7 @@ IF (OS_LINUX)
         file_params_linux.cpp
         filesystem_ops.cpp
         filesystem_ops_mock.cpp
+        fileset_lock.cpp
         uring_router.cpp
     )
 ELSE(OS_LINUX)
@@ -54,6 +55,7 @@ SRCS(
     filesystem_ops.h
     filesystem_ops_mock.h
     fileset_control.h
+    fileset_lock.h
     aio_map.cpp
     buffers.cpp
     buffers.h
