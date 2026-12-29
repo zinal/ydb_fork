@@ -128,6 +128,12 @@ public:
         }
         for (int i = 0; i < ret; ++i) {
             auto* op = static_cast<TFileSetIoOperation*>(ioEvents[i].obj);
+#if defined(__has_feature)
+#    if __has_feature(thread_sanitizer)
+            // Thread Sanitizer does not consider io_submit / io_getevents synchronization.
+            AtomicLoad((char*)op);
+#    endif
+#endif
             events[i].Operation = op;
             events[i].Result = ioEvents[i].res < 0 ? MapErrno(-ioEvents[i].res) : EIoResult::Ok;
             if (op->GetSize() && events[i].Result == EIoResult::Ok &&
@@ -200,6 +206,12 @@ public:
     EIoResult Submit(IAsyncIoOperation* op, ICallback* callback) override {
         op->SetCallback(callback);
         iocb* ios[1] = {static_cast<iocb*>(static_cast<TFileSetIoOperation*>(op))};
+#if defined(__has_feature)
+#    if __has_feature(thread_sanitizer)
+        // Thread Sanitizer does not consider io_submit / io_getevents synchronization.
+        AtomicStore((char*)op, *(char*)op);
+#    endif
+#endif
         int ret = io_submit(IoContext, 1, ios);
         if (ret < 0) {
             LastErrno = -ret;

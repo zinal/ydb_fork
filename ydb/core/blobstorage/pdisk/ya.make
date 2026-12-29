@@ -102,6 +102,8 @@ SRCS(
     blobstorage_pdisk_fileset_format.cpp
     blobstorage_pdisk_fileset_ops.cpp
     blobstorage_pdisk_fileset_broker.cpp
+    blobstorage_pdisk_fileset_broker_actor.cpp
+    blobstorage_pdisk_fileset_pool.cpp
 )
 
 END()

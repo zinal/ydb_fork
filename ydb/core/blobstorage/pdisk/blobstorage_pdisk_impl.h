@@ -23,6 +23,7 @@
 #include "blobstorage_pdisk_writer.h"
 #include "blobstorage_pdisk_impl_metadata.h"
 #include "blobstorage_pdisk_fileset_ops.h"
+#include "blobstorage_pdisk_fileset_pool.h"
 
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/control/lib/immediate_control_board_wrapper.h>
@@ -240,6 +241,9 @@ public:
     THolder<TFileSetOps> FileSetOps;
     TVector<TChunkIdx> FileSetRetiring;
     std::atomic<bool> FileSetRestorePointDone{false};
+    TFileSetWaitingQueue FileSetWaiters;
+    THashSet<TChunkIdx> FileSetQueuedReady;
+    ui32 FileSetEffectivePool = 0;
 
 
     TSysLogRecord SysLogRecord; // Current sys log record state, part 1 of 2
@@ -430,6 +434,16 @@ public:
             NKikimrBlobStorage::TPDiskSpaceColor::E *estimatedColor = nullptr,
             EAllocationPurpose purpose = EAllocationPurpose::Recovery);
     void ChunkReserve(TChunkReserve &evChunkReserve);
+    ui32 GetFileSetAvailableChunks() const;
+    ui32 GetFileSetUsedChunks() const;
+    void ApplyFileSetPoolDamping();
+    void ServiceFileSetWaiters();
+    void ReplyFileSetReserve(const TFileSetWaitingReservation& item, NKikimrProto::EReplyStatus status,
+            const TVector<TChunkIdx>& chunks, const TString& error);
+    bool AdmitFileSetReservation(TOwner owner, ui32 count, bool forHousekeeping,
+            NKikimrBlobStorage::TPDiskSpaceColor::E refuseAtColor, EAllocationPurpose purpose,
+            NKikimrBlobStorage::TPDiskSpaceColor::E *estimatedColor, TString& errorReason);
+    TVector<TChunkIdx> GrantFileSetReadyChunks(TOwner owner, ui32 count, TString& errorReason);
     bool ValidateForgetChunk(ui32 chunkIdx, TOwner owner, bool isDDisk, TStringStream& outErrorReason);
     void ChunkForget(TChunkForget &evChunkForget);
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

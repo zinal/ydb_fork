@@ -984,6 +984,17 @@ public:
         ColorBorderOccupancy = OwnerQuota->GetOccupancyForColor(ColorBorder);
     }
 
+    void ResizeUserPool(i64 pool) {
+        if (pool < 0) {
+            pool = 0;
+        }
+        GlobalQuota->ForceHardLimit(OwnerBeginUser, pool);
+        SharedQuota->ForceHardLimit(pool, ChunkLimits);
+        OwnerQuota->SetTotal(pool);
+        RecomputeStaticReserve();
+        ColorBorderOccupancy = OwnerQuota->GetOccupancyForColor(ColorBorder);
+    }
+
     void SetStaticGroupChunkReservePerMille(ui32 perMille) {
         Params.StaticGroupChunkReservePerMille = perMille;
         RecomputeStaticReserve();

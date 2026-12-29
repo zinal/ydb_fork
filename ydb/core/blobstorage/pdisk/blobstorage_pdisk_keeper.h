@@ -132,6 +132,34 @@ public:
       return ChunkTracker.GetTotalHardLimit();
     }
 
+    bool ChargeOwner(TOwner owner, ui32 chunkCount, TString &outErrorReason) {
+        return ChunkTracker.TryAllocate(owner, chunkCount, outErrorReason);
+    }
+
+    void ReleaseCharge(TOwner owner, ui32 chunkCount) {
+        ChunkTracker.Release(owner, chunkCount);
+    }
+
+    TVector<TChunkIdx> PopReadyChunks(ui32 chunkCount, TString &outErrorReason) {
+        TVector<TChunkIdx> chunks;
+        chunks.resize(chunkCount);
+        for (ui32 i = 0; i < chunkCount; ++i) {
+            TChunkIdx idx = PopFree(outErrorReason);
+            if (idx == 0) {
+                for (ui32 f = 0; f < i; ++f) {
+                    UntrimmedFreeChunks.Push(chunks[f]);
+                }
+                return {};
+            }
+            chunks[i] = idx;
+        }
+        return chunks;
+    }
+
+    void ResizeUserPool(i64 pool) {
+        ChunkTracker.ResizeUserPool(pool);
+    }
+
     TChunkIdx PopOwnerFreeChunk(TOwner owner, TString &outErrorReason) {
         if (ChunkTracker.TryAllocate(owner, 1, outErrorReason)) {
             TChunkIdx idx = (FileSetLogEnd && (owner == OwnerSystem || owner == OwnerCommonStaticLog))

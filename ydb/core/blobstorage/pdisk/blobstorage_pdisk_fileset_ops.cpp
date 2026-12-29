@@ -12,6 +12,10 @@ TFileSetOps::TFileSetOps(TString path, NPDisk::IFilesystemOps& ops)
     , Ops(ops)
 {}
 
+TFileSetOps::~TFileSetOps() {
+    StopWorker();
+}
+
 void TFileSetOps::SetGeometry(const NPDisk::TFileSetGeometry& geometry) {
     Geometry = geometry;
 }
@@ -246,6 +250,75 @@ TString TFileSetOps::Reconcile(const TVector<ui32>& ownedChunks, bool readOnly) 
         }
     }
     return {};
+}
+
+void TFileSetOps::StartWorker() {
+    if (Worker) {
+        return;
+    }
+    WorkerStop = false;
+    Worker.Reset(new TThread([this]() { WorkerLoop(); }));
+    Worker->Start();
+}
+
+void TFileSetOps::StopWorker() {
+    {
+        TGuard<TMutex> guard(WorkerMutex);
+        WorkerStop = true;
+        WorkerCond.BroadCast();
+    }
+    if (Worker) {
+        Worker->Join();
+        Worker.Reset();
+    }
+}
+
+void TFileSetOps::RunSync(std::function<void()> fn) {
+    if (!Worker) {
+        fn();
+        return;
+    }
+    TMutex doneMutex;
+    TCondVar doneCond;
+    bool done = false;
+    Post([&]() {
+        fn();
+        TGuard<TMutex> guard(doneMutex);
+        done = true;
+        doneCond.Signal();
+    });
+    TGuard<TMutex> guard(doneMutex);
+    while (!done) {
+        doneCond.WaitI(doneMutex);
+    }
+}
+
+void TFileSetOps::Post(std::function<void()> fn) {
+    if (!Worker) {
+        fn();
+        return;
+    }
+    TGuard<TMutex> guard(WorkerMutex);
+    WorkerQueue.push_back(std::move(fn));
+    WorkerCond.Signal();
+}
+
+void TFileSetOps::WorkerLoop() {
+    while (true) {
+        std::function<void()> job;
+        {
+            TGuard<TMutex> guard(WorkerMutex);
+            while (WorkerQueue.empty() && !WorkerStop) {
+                WorkerCond.WaitI(WorkerMutex);
+            }
+            if (WorkerStop && WorkerQueue.empty()) {
+                return;
+            }
+            job = std::move(WorkerQueue.front());
+            WorkerQueue.pop_front();
+        }
+        job();
+    }
 }
 
 } // namespace NKikimr

@@ -2,6 +2,7 @@
 #include "blobstorage_pdisk_fileset.h"
 #include "blobstorage_pdisk_fileset_broker.h"
 #include "blobstorage_pdisk_fileset_format.h"
+#include "blobstorage_pdisk_fileset_pool.h"
 #include "blobstorage_pdisk_tools.h"
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -117,6 +118,29 @@ Y_UNIT_TEST_SUITE(TPDiskFileSet) {
         auto g2 = broker.GetGrant(2);
         UNIT_ASSERT(g1.Growth + 3 <= 23);
         UNIT_ASSERT(g2.Growth + 3 <= 23);
+    }
+
+    Y_UNIT_TEST(PoolDampingMovesOnlyOnTwoStepsUp) {
+        UNIT_ASSERT_VALUES_EQUAL(FileSetPoolStep(100), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(DampFileSetPool(100, 101, 10), 100u);
+        UNIT_ASSERT_VALUES_EQUAL(DampFileSetPool(100, 99, 10), 98u);
+        UNIT_ASSERT_VALUES_EQUAL(DampFileSetPool(100, 104, 10), 104u);
+        UNIT_ASSERT_VALUES_EQUAL(DampFileSetPool(50, 10, 12), 12u);
+    }
+
+    Y_UNIT_TEST(WhiteboardReportsEffectivePool) {
+        TActorTestContext context(FileSetSettings());
+        auto* pdisk = context.GetPDisk();
+        UNIT_ASSERT(pdisk);
+        auto* report = NActors::NewEvent<NPDisk::TEvWhiteboardReportResult>();
+        report->PDiskState = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
+        auto request = std::unique_ptr<NPDisk::TWhiteboardReport>(
+            pdisk->ReqCreator.CreateFromArgs<NPDisk::TWhiteboardReport>(context.Sender, report));
+        pdisk->WhiteboardReport(*request);
+        const auto result = context.GetRuntime()->GrabEdgeEvent<NPDisk::TEvWhiteboardReportResult>(context.Sender);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT(result->Get()->PDiskState->Record.GetTotalSize() < pdisk->Format.DiskSize);
+        UNIT_ASSERT(result->Get()->PDiskState->Record.GetAvailableSize() > 0);
     }
 }
 

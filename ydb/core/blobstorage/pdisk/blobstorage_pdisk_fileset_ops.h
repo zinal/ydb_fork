@@ -9,6 +9,13 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
+#include <util/system/condvar.h>
+#include <util/system/mutex.h>
+#include <util/system/thread.h>
+#include <util/generic/ptr.h>
+
+#include <deque>
+#include <functional>
 
 namespace NKikimr {
 
@@ -23,6 +30,7 @@ enum class EFileSetChunkFileState {
 class TFileSetOps {
 public:
     TFileSetOps(TString path, NPDisk::IFilesystemOps& ops = NPDisk::DefaultFilesystemOps());
+    ~TFileSetOps();
 
     void SetGeometry(const NPDisk::TFileSetGeometry& geometry);
     const NPDisk::TFileSetGeometry& GetGeometry() const {
@@ -44,7 +52,14 @@ public:
     ui32 ReadyMinimum() const;
     ui32 ReadyMaximum() const;
 
+    void StartWorker();
+    void StopWorker();
+    void RunSync(std::function<void()> fn);
+    void Post(std::function<void()> fn);
+
 private:
+    void WorkerLoop();
+
     TString ChunkPath(ui32 chunkIdx) const;
     int SyncFile(const TString& path);
     int CheckAllocated(const TString& path) const;
@@ -53,6 +68,11 @@ private:
     NPDisk::IFilesystemOps& Ops;
     NPDisk::TFileSetGeometry Geometry;
     THashMap<ui32, EFileSetChunkFileState> States;
+    TMutex WorkerMutex;
+    TCondVar WorkerCond;
+    std::deque<std::function<void()>> WorkerQueue;
+    THolder<TThread> Worker;
+    bool WorkerStop = false;
 };
 
 } // namespace NKikimr

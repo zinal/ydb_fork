@@ -1906,7 +1906,8 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                 } else {
                     params.ChunkBaseLimit = Cfg->ChunkBaseLimit;
                 }
-                params.TightSpaceColorFloors = tightSpaceColors;
+                params.TightSpaceColorFloors = tightSpaceColors
+                    || (BlockDevice && BlockDevice->GetFileSetControl());
                 for (ui32 ownerId = OwnerBeginUser; ownerId < OwnerEndUser; ++ownerId) {
                     if (OwnerData[ownerId].VDiskId != TVDiskID::InvalidId) {
                         params.OwnersInfo[ownerId] = {
@@ -1928,6 +1929,9 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorCalculatingChunkQuotas;
                     PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false, errorReason));
                     return;
+                }
+                if (BlockDevice && BlockDevice->GetFileSetControl()) {
+                    ApplyFileSetPoolDamping();
                 }
             }
 

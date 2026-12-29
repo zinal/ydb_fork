@@ -6,7 +6,9 @@
 
 #include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
 #include <ydb/core/blobstorage/crypto/default.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_fileset_broker_actor.h>
 #include <ydb/library/pdisk_io/file_params.h>
+#include <util/folder/path.h>
 #include <ydb/library/pdisk_io/wcache.h>
 #include <google/protobuf/wire_format_lite.h>
 
@@ -527,6 +529,12 @@ namespace NKikimr::NStorage {
         Cfg->PDiskKey.Initialize();
         auto* subsystem = ActorContext().ActorSystem()->GetSubSystem<IPDiskSubsystem>();
         Y_ABORT_UNLESS(subsystem, "IPDiskSubsystem is not registered");
+        // Create the space-broker actor on the first directory PDisk. Registering it
+        // unconditionally in NodeWarden Bootstrap changes actor delivery order in
+        // existing restart tests that never start a FileSet.
+        if (!FileSetSpaceBrokerActor && TFsPath(pdisk.GetPath()).IsDirectory()) {
+            FileSetSpaceBrokerActor = Register(CreateFileSetSpaceBrokerActor());
+        }
         subsystem->Start(ActorContext(), pdiskID, pdiskConfig, Cfg->PDiskKey,
             blobStorageExecutorPoolId, LocalNodeId);
         if (!temporary) {
