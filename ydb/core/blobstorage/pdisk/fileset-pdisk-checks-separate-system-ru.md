@@ -9,8 +9,8 @@
 - Репозиторий: `https://github.com/zinal/ydb_fork`
 - PR реализации: https://github.com/zinal/ydb_fork/pull/74
 - Ветка реализации: `cursor/fileset-pdisk-impl-c6f0`
-- Head после rebase: `71880d02bdc9ab4c7c4078246d9f2278090b55ef`
-- База rebase: `origin/main` `088ef2a49876997d7203feca11e3a25e447b8483`
+- База этого rebase: `origin/main` `658a4489ee82d1a6e3b87cd27bcd2f393c74de78`
+- Перед прогоном запишите фактический `git rev-parse HEAD` ветки. Команды диска ниже верны только для `ydbd`, собранного из этой ветки.
 - Спецификация: https://github.com/zinal/ydb_fork/pull/72, ветка `cursor/fileset-pdisk-spec-cdcb`
 - Уточнение спецификации: https://github.com/zinal/ydb_fork/pull/73
 
@@ -61,7 +61,7 @@
 
 ## Шаг 1. Подготовка отдельной машины и дерева
 
-**Цель.** Получить чистое дерево на head `71880d02bdc9ab4c7c4078246d9f2278090b55ef`, проверить машину и собрать `ydbd`/`ydb`.
+**Цель.** Получить дерево ветки `cursor/fileset-pdisk-impl-c6f0`, проверить машину и собрать `ydbd`/`ydb` из этого дерева.
 
 **Предусловия.** Linux, `git`, `ya`, компилятор из поставки `ya`. Для полной матрицы лучше десятки ГиБ свободного места; CI для coredump резервирует ещё 100 ГиБ. Для loop, XFS, `dm-log-writes` и части functional нужен root. Каталоги FileSet должны поддерживать `O_DIRECT`. ramfs не подходит. tmpfs допустим только если ядро даёт `O_DIRECT`.
 
@@ -80,24 +80,74 @@ ls /dev/kvm
 git clone https://github.com/zinal/ydb_fork.git
 cd ydb_fork
 git fetch origin main cursor/fileset-pdisk-impl-c6f0 cursor/fileset-pdisk-spec-cdcb
-git checkout --detach 71880d02bdc9ab4c7c4078246d9f2278090b55ef
+git checkout --detach origin/cursor/fileset-pdisk-impl-c6f0
 git rev-parse HEAD
-git merge-base HEAD 088ef2a49876997d7203feca11e3a25e447b8483
+git merge-base HEAD origin/main
 git rev-parse origin/main
 
 grep -n 'EnableCommitRetry\|EnableFileSetPDisk' ydb/core/protos/feature_flags.proto
+grep -n 'IsFileSetDirectory\|ObliterateFileSet' ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.cpp
+grep -n 'TToolsCommand\|"tools"' ydb/core/driver_lib/cli_utils/cli_cmds_root.cpp
 
 ./ya make --build relwithdebinfo ydb/apps/ydbd ydb/apps/ydb
 ```
 
-Если `origin/main` уже новее `088ef2a49876997d7203feca11e3a25e447b8483`, сначала зафиксируйте это в журнале прогона. Этот runbook сверен с head `71880d02bdc9ab4c7c4078246d9f2278090b55ef` на базе `088ef2a49876997d7203feca11e3a25e447b8483`.
+Не используйте заранее собранный `ydbd` из другого каталога, например `./src/ydb-server/.../ydbd`, пока шаг 1.1 не подтвердит, что это тот же бинарник с FileSet.
 
 **Ожидаемый результат.**
 
-- успех: `git rev-parse HEAD` печатает `71880d02bdc9ab4c7c4078246d9f2278090b55ef`; `merge-base` печатает `088ef2a49876997d7203feca11e3a25e447b8483`; в `feature_flags.proto` есть `EnableCommitRetry = 449` и `EnableFileSetPDisk = 450`; сборка `ydbd` и `ydb` заканчивается без ошибки
-- провал: другой HEAD, нет тега 450 у `EnableFileSetPDisk`, ошибка сборки, нет `ya`, мало места на диске
+- успех: `HEAD` принадлежит `origin/cursor/fileset-pdisk-impl-c6f0`; в `feature_flags.proto` есть `EnableCommitRetry = 449` и `EnableFileSetPDisk = 450`; в `blobstorage_pdisk_tools.cpp` есть `IsFileSetDirectory` и `ObliterateFileSet`; в `cli_cmds_root.cpp` есть команда `tools`; сборка `ydbd` и `ydb` заканчивается без ошибки
+- провал: дерево не с этой ветки, нет FileSet-обработчика каталога, нет команды `tools`, ошибка сборки, нет `ya`, мало места на диске
 
-Запишите: ОС, ядро, CPU, RAM, ФС корня, наличие KVM, `queue/fua` дисков.
+Запишите: ОС, ядро, CPU, RAM, ФС корня, наличие KVM, `queue/fua` дисков, `HEAD`.
+
+---
+
+## Шаг 1.1. Проверка, что этот `ydbd` умеет FileSet-каталог
+
+**Цель.** До любой команды `obliterate`/`format`/`info`/`metadata` убедиться, что запускаемый бинарник собран из ветки реализации и принимает каталог. Флаг `EnableFileSetPDisk` для CLI не нужен: он охраняет только форматирование при старте PDisk.
+
+**Предусловия.** Шаг 1 завершён. Бинарник: `./ydb/apps/ydbd/ydbd` из только что собранного дерева. Каталог проверки лежит на ext4 или XFS.
+
+**Команды.**
+
+```bash
+YDBD=./ydb/apps/ydbd/ydbd
+"$YDBD" --help
+"$YDBD" tools disk --help
+"$YDBD" tools disk obliterate --help
+
+# Отрицательная проверка чужого или старого бинарника:
+# если команда ниже печатает Unknown command 'tools', этот ydbd не подходит.
+# Не вызывайте после этого obliterate на каталоге.
+
+PROBE="$(pwd)/fileset-cli-probe"
+mkdir -p "$PROBE"
+findmnt -no FSTYPE,TARGET "$PROBE"
+# ФС должна быть ext4 или xfs. На tmpfs/ramfs obliterate каталога откажется.
+"$YDBD" tools disk obliterate "$PROBE"
+ls -la "$PROBE"
+rm -rf "$PROBE"
+```
+
+Канонические команды этого head:
+
+```bash
+ydbd tools disk obliterate <PATH>
+ydbd tools disk format --guid <NUM> --main-key <NUM> --disk-size 8G --physical-chunk-size 32M <PATH>
+ydbd tools disk info --main-key <NUM> <PATH>
+ydbd tools disk metadata read --main-key <NUM> <PATH>
+ydbd tools disk metadata write --main-key <NUM> ... <PATH>
+```
+
+`tools disk metadata` скрыта в справке, но вызывается. `disk info` и `disk format` без `--main-key` завершаются ошибкой `missing main-key param`. `disk format` без `--guid` тоже не запускается.
+
+Скрытый старый путь `ydbd admin bs disk obliterate` на этом head вызывает тот же `ObliterateDisk`. На бинарнике без FileSet он открывает путь как файл и падает с `Is a directory`. Не используйте `admin bs disk ...` как основную команду runbook.
+
+**Ожидаемый результат.**
+
+- успех: `--help` показывает `tools`; `tools disk --help` показывает `obliterate`, `format`, `info`; пробный `obliterate` на пустом каталоге создаёт файл `unformatted` и код выхода `0`
+- провал: `Unknown command 'tools'` — бинарник старый или чужой, в нём нет CLI этой ветки; `Error 21: Is a directory` / `can't open "... " with mode RdWr` — бинарник открывает каталог как файл и не содержит FileSet-обработчик. В обоих случаях остановитесь и пересоберите `ydbd` из ветки реализации. Не продолжайте шаги с каталогами
 
 ---
 
@@ -105,16 +155,23 @@ grep -n 'EnableCommitRetry\|EnableFileSetPDisk' ydb/core/protos/feature_flags.pr
 
 **Цель.** Подготовить каталог так, как этого требует FileSet, и убедиться, что файловая система даёт `O_DIRECT`.
 
-**Предусловия.** Шаг 1 завершён. Каталог лежит на ext4 или XFS. Есть право создать каталог и вызвать `ydbd tools disk obliterate`. Минимум свободного места на одном каталоге: фиксированные файлы плюс 64 чанка данных, около 2.6 ГиБ. Это технический минимум, не рабочий размер.
+**Предусловия.** Шаги 1 и 1.1 завершены успешно. Каталог лежит на ext4 или XFS. Есть право создать каталог и вызвать `./ydb/apps/ydbd/ydbd tools disk obliterate`. Для `format` с размером по умолчанию 8 ГиБ нужно свободное место под `system`, `metadata` и `log`. Это технический минимум, не рабочий размер.
 
 **Команды.**
 
 ```bash
+YDBD=./ydb/apps/ydbd/ydbd
+MAIN_KEY=1
 sudo mkdir -p /var/lib/ydb/pdisk1
 sudo chown "$(whoami)" /var/lib/ydb/pdisk1
-./ydb/apps/ydbd/ydbd tools disk obliterate /var/lib/ydb/pdisk1
-./ydb/apps/ydbd/ydbd tools disk info /var/lib/ydb/pdisk1
+"$YDBD" tools disk obliterate /var/lib/ydb/pdisk1
 ls -la /var/lib/ydb/pdisk1
+# После obliterate каталог ещё не отформатирован: format info появится только после format или первого старта с флагом.
+# Не вызывайте disk info на одном только unformatted и не считайте отказ чтения формата провалом obliterate.
+"$YDBD" tools disk format --guid 1001 --main-key "$MAIN_KEY" --disk-size 8G --physical-chunk-size 32M /var/lib/ydb/pdisk1
+"$YDBD" tools disk info --main-key "$MAIN_KEY" /var/lib/ydb/pdisk1
+"$YDBD" tools disk metadata read --main-key "$MAIN_KEY" --json /var/lib/ydb/pdisk1
+# До первого старта кластера metadata может быть пустой: команда печатает {} и завершается с кодом 0.
 
 python3 - <<'PY'
 import os
@@ -148,8 +205,8 @@ host_configs:
 
 **Ожидаемый результат.**
 
-- успех: после `obliterate` в каталоге есть файл `unformatted`; `disk info` читает каталог без ошибки формата живого диска; скрипт печатает `O_DIRECT ok`
-- провал: `obliterate` отказывается работать не на ext4/XFS; нет `unformatted`; `O_DIRECT` даёт `EINVAL`; пустой каталог без `system` и без `unformatted` позже должен дать ошибку открытия и не форматироваться — если он всё же форматируется, это провал
+- успех: после `obliterate` есть `unformatted` и каталог `data`; `format` создаёт `system`, `metadata`, `log`; `disk info --main-key` печатает `FormatFlags` с `FormatFlagFileSet`; `metadata read --json` печатает JSON или `{}`; скрипт печатает `O_DIRECT ok`
+- провал: `Unknown command 'tools'`; `Is a directory`; нет `unformatted`; `missing main-key param`; `O_DIRECT` даёт `EINVAL`; obliterate на не-ext4/не-XFS должен отказаться. Пустой каталог без `system` и без `unformatted` позже должен дать ошибку открытия и не форматироваться
 
 ---
 
@@ -410,10 +467,12 @@ host_configs:
 
 ```bash
 ./ya make --build relwithdebinfo -tA ydb/tests/functional/blobstorage -F 'test_fileset_pdisk.py'
-ydbd tools disk obliterate /var/lib/ydb/pdisk1
-ydbd tools disk format --guid 1 --main-key <key> /var/lib/ydb/pdisk1
-ydbd tools disk info /var/lib/ydb/pdisk1
-ydbd tools disk metadata read /var/lib/ydb/pdisk1
+YDBD=./ydb/apps/ydbd/ydbd
+MAIN_KEY=1
+"$YDBD" tools disk obliterate /var/lib/ydb/pdisk1
+"$YDBD" tools disk format --guid 1001 --main-key "$MAIN_KEY" --disk-size 8G --physical-chunk-size 32M /var/lib/ydb/pdisk1
+"$YDBD" tools disk info --main-key "$MAIN_KEY" /var/lib/ydb/pdisk1
+"$YDBD" tools disk metadata read --main-key "$MAIN_KEY" --json /var/lib/ydb/pdisk1
 ```
 
 Сценарии:
@@ -430,7 +489,7 @@ ydbd tools disk metadata read /var/lib/ydb/pdisk1
 | F8 | CLI metadata на подготовленном и отформатированном каталоге | Тот же результат, что для файла |
 | F9 | Флаг выключен: существующий FileSet, подготовленный каталог, доступ к metadata. Затем флаг включить и перезапустить PDisk | Первый открывается с предупреждением, второй не форматируется и сообщает причину, третий работает. После рестарта второй форматируется |
 
-`disk format` сначала делает те же шаги, что `obliterate`. На кластере с одной нодой перед obliterate сохранить metadata: `disk metadata read`, затем `obliterate`, затем `disk metadata write`, и только потом старт.
+`tools disk format` сначала делает те же шаги, что `obliterate`. На кластере с одной нодой перед obliterate сохранить metadata: `tools disk metadata read --main-key ...`, затем `obliterate`, затем `tools disk metadata write --main-key ...`, и только потом старт.
 
 Пока harness не умеет каталоги, F1–F9 можно пройти ручным кластером `ydbd` на подготовленных каталогах. Это не замена CI functional.
 
@@ -438,11 +497,11 @@ ydbd tools disk metadata read /var/lib/ydb/pdisk1
 for i in 1 2 3; do
   sudo mkdir -p /var/lib/ydb/pdisk$i
   sudo chown "$(whoami)" /var/lib/ydb/pdisk$i
-  ydbd tools disk obliterate /var/lib/ydb/pdisk$i
+  ./ydb/apps/ydbd/ydbd tools disk obliterate /var/lib/ydb/pdisk$i
 done
 # конфиг: пути — каталоги, enable_file_set_pdisk: true, expected_slot_count задан
-ydbd server --config-path cfg.yaml
-ydb -e grpc://127.0.0.1:2135 -d /Root/db scheme ls
+./ydb/apps/ydbd/ydbd server --yaml-config cfg.yaml
+./ydb/apps/ydb/ydb -e grpc://127.0.0.1:2135 -d /Root/db scheme ls
 ```
 
 **Ожидаемый результат.**
@@ -596,8 +655,8 @@ curl "http://127.0.0.1:8765/actors/load" \
 **Команды.** Три режима: только `fallocate`; заливка нулями до READY; заливка READY в простое. Повторить L3 на каждом режиме.
 
 ```bash
-ydb -e grpc://<node>:2135 -d /Root/db workload kv init --rows 1000
-ydb -e grpc://<node>:2135 -d /Root/db workload kv run upsert --threads 1 --seconds 3600
+./ydb/apps/ydb/ydb -e grpc://<node>:2135 -d /Root/db workload kv init --rows 1000
+./ydb/apps/ydb/ydb -e grpc://<node>:2135 -d /Root/db workload kv run upsert --threads 1 --seconds 3600
 ```
 
 Пока ручки нет, stand-alone программа пишет первый блок в файл после одного `fallocate` и после `fallocate` плюс нули.
@@ -620,8 +679,8 @@ ydb -e grpc://<node>:2135 -d /Root/db workload kv run upsert --threads 1 --secon
 # гостевая ФС на отдельном диске, кластер FileSet под нагрузкой kv
 # затем virsh destroy <vm>  либо echo b > /proc/sysrq-trigger внутри гостя
 # после старта:
-ydbd tools disk info /var/lib/ydb/pdisk1
-ydb -e grpc://<node>:2135 -d /Root/db workload kv run select --threads 1 --seconds 60
+./ydb/apps/ydbd/ydbd tools disk info --main-key 1 /var/lib/ydb/pdisk1
+./ydb/apps/ydb/ydb -e grpc://<node>:2135 -d /Root/db workload kv run select --threads 1 --seconds 60
 ```
 
 `dm-log-writes` требует root, модуль `dm-log-writes` и отдельное устройство журнала. Журнал после сбоя проигрывается на копии, затем проверяется целостность подтверждённых записей.
@@ -665,7 +724,7 @@ sudo mount "$LOOP" /mnt/fileset-n1
 for i in 1 2 3; do
   sudo mkdir -p /mnt/fileset-n1/pdisk$i
   sudo chown "$(whoami)" /mnt/fileset-n1/pdisk$i
-  ydbd tools disk obliterate /mnt/fileset-n1/pdisk$i
+  ./ydb/apps/ydbd/ydbd tools disk obliterate /mnt/fileset-n1/pdisk$i
 done
 df -B1 /mnt/fileset-n1
 ```
@@ -683,8 +742,8 @@ df -B1 /mnt/fileset-n1
 7. Сверить последние подтверждённые значения с эталоном нагрузки.
 
 ```bash
-ydb -e grpc://<node>:2135 -d /Root/db workload kv init --rows <N>
-ydb -e grpc://<node>:2135 -d /Root/db workload kv run upsert --threads 1
+./ydb/apps/ydb/ydb -e grpc://<node>:2135 -d /Root/db workload kv init --rows <N>
+./ydb/apps/ydb/ydb -e grpc://<node>:2135 -d /Root/db workload kv run upsert --threads 1
 ```
 
 `--rows` и размер строки подобрать так, чтобы живых данных было 1 ГиБ до репликации.
@@ -814,7 +873,7 @@ sudo xfs_quota -x -c 'report -p' /mnt/fileset-xfs
 
 ```bash
 fallocate -l 2G /var/lib/ydb/fill-space.bin
-ydb -e grpc://127.0.0.1:2135 -d /Root/db workload kv run upsert --threads 1 --seconds 60
+./ydb/apps/ydb/ydb -e grpc://127.0.0.1:2135 -d /Root/db workload kv run upsert --threads 1 --seconds 60
 rm -f /var/lib/ydb/fill-space.bin
 ```
 
@@ -835,13 +894,13 @@ rm -f /var/lib/ydb/fill-space.bin
 
 **Цель.** Проверить F7/F8, B4 и честность текущего functional skip.
 
-**Предусловия.** Остановленный каталог FileSet для копирования. Два прогона нагрузки PDisk для B4: на базе `088ef2a49876997d7203feca11e3a25e447b8483` и на head `71880d02bdc9ab4c7c4078246d9f2278090b55ef`.
+**Предусловия.** Остановленный каталог FileSet для копирования. Два прогона нагрузки PDisk для B4: на `origin/main` и на head ветки реализации.
 
 **Команды.**
 
 ```bash
-ydbd tools disk info /var/lib/ydb/pdisk1
-ydbd tools disk metadata read /var/lib/ydb/pdisk1
+./ydb/apps/ydbd/ydbd tools disk info --main-key 1 /var/lib/ydb/pdisk1
+./ydb/apps/ydbd/ydbd tools disk metadata read --main-key 1 --json /var/lib/ydb/pdisk1
 # B4: PDiskWriteLoad / PDiskLogLoad до и после изменения, см. шаг 9.1
 python3 - <<'PY'
 import os, tempfile
@@ -869,9 +928,12 @@ PY
 
 ```bash
 git rev-parse HEAD
-# ожидается 71880d02bdc9ab4c7c4078246d9f2278090b55ef
+git rev-parse origin/cursor/fileset-pdisk-impl-c6f0
+# эти два SHA должны совпасть
 grep -n 'EnableFileSetPDisk' ydb/core/protos/feature_flags.proto
 # ожидается тег 450
+./ydb/apps/ydbd/ydbd tools disk --help
+# ожидаются obliterate, format, info
 ```
 
 Затем сверьте журнал прогона со списком ниже.
