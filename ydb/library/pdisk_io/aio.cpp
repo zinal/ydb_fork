@@ -1,4 +1,5 @@
 #include "aio.h"
+#include "aio_fileset.h"
 #include "file_params.h"
 
 namespace NKikimr {
@@ -8,6 +9,8 @@ std::unique_ptr<IAsyncIoContext> TIoContextFactoryOSS::CreateAsyncIoContext(cons
             TDeviceMode::TFlags flags, TIntrusivePtr<TSectorMap> sectorMap) const {
     if (sectorMap) {
         return CreateAsyncIoContextMap(path, pDiskId, sectorMap);
+    } else if (IsFileSetPath(path)) {
+        return CreateAsyncIoContextFileSet(path, pDiskId, flags);
     } else {
         return CreateAsyncIoContextReal(path, pDiskId, flags);
     }

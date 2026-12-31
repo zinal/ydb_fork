@@ -22,6 +22,8 @@
 #include "blobstorage_pdisk_util_countedqueuemanyone.h"
 #include "blobstorage_pdisk_writer.h"
 #include "blobstorage_pdisk_impl_metadata.h"
+#include "blobstorage_pdisk_fileset_ops.h"
+#include "blobstorage_pdisk_fileset_pool.h"
 
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/control/lib/immediate_control_board_wrapper.h>
@@ -236,6 +238,12 @@ public:
     // Chunks that are owned by killed owner, but have operations InFlight
     TVector<TChunkIdx> QuarantineChunks;
     TVector<TOwner> QuarantineOwners;
+    THolder<TFileSetOps> FileSetOps;
+    TVector<TChunkIdx> FileSetRetiring;
+    std::atomic<bool> FileSetRestorePointDone{false};
+    TFileSetWaitingQueue FileSetWaiters;
+    THashSet<TChunkIdx> FileSetQueuedReady;
+    ui32 FileSetEffectivePool = 0;
 
 
     TSysLogRecord SysLogRecord; // Current sys log record state, part 1 of 2
@@ -372,8 +380,11 @@ public:
     // moves this owner's retention point forward; it is compared under StateMutex.
     bool PreallocateLogChunks(ui64 headedRecordSize, TOwner owner, ui64 lsn, EOwnerGroupType ownerGroupType,
             bool isAllowedForSpaceRed, ui64 firstLsnToKeep = 0);
+    bool CanPreallocateLogChunks(ui64 headedRecordSize, TOwner owner, EOwnerGroupType ownerGroupType,
+            bool isAllowedForSpaceRed, ui64 firstLsnToKeep = 0);
     bool AllocateLogChunks(ui32 chunksNeeded, ui32 chunksContainingPayload, TOwner owner, ui64 lsn,
-            EOwnerGroupType ownerGroupType, bool isAllowedForSpaceRed, ui64 firstLsnToKeep = 0);
+            EOwnerGroupType ownerGroupType, bool isAllowedForSpaceRed, ui64 firstLsnToKeep = 0,
+            bool allowRestartReserve = false);
     void LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit);
     void CommitLogChunks(TCommitLogChunks &req);
     void OnLogCommitDone(TLogCommitDone &req);
@@ -423,6 +434,16 @@ public:
             NKikimrBlobStorage::TPDiskSpaceColor::E *estimatedColor = nullptr,
             EAllocationPurpose purpose = EAllocationPurpose::Recovery);
     void ChunkReserve(TChunkReserve &evChunkReserve);
+    ui32 GetFileSetAvailableChunks() const;
+    ui32 GetFileSetUsedChunks() const;
+    void ApplyFileSetPoolDamping();
+    void ServiceFileSetWaiters();
+    void ReplyFileSetReserve(const TFileSetWaitingReservation& item, NKikimrProto::EReplyStatus status,
+            const TVector<TChunkIdx>& chunks, const TString& error);
+    bool AdmitFileSetReservation(TOwner owner, ui32 count, bool forHousekeeping,
+            NKikimrBlobStorage::TPDiskSpaceColor::E refuseAtColor, EAllocationPurpose purpose,
+            NKikimrBlobStorage::TPDiskSpaceColor::E *estimatedColor, TString& errorReason);
+    TVector<TChunkIdx> GrantFileSetReadyChunks(TOwner owner, ui32 count, TString& errorReason);
     bool ValidateForgetChunk(ui32 chunkIdx, TOwner owner, bool isDDisk, TStringStream& outErrorReason);
     void ChunkForget(TChunkForget &evChunkForget);
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -453,7 +474,10 @@ public:
     // StateMutex must be held by the caller.
     void FillFormatContext(NPDisk::TEvYardInitResult &result);
     std::shared_ptr<TChunkNonces> ChunkNonces;
-    void ReturnChunkToFreeList(TOwner owner, TChunkIdx chunkIdx);
+    void ReturnChunkToFreeList(TOwner owner, TChunkIdx chunkIdx, bool waitForRestorePoint = false);
+    void ReleaseFileSetRetiring();
+    void ReleaseFileSetRetiringLocked();
+    bool IsFileSetUserChunk(TChunkIdx chunkIdx) const;
     TFormatContextPtr FormatContextCache; // created on first use; the format does not change afterwards
     bool YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner);
     void AttachSharedUringRouter(const TYardInit& evYardInit, TEvYardInitResult& result);

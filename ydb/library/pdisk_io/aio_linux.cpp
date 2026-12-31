@@ -234,8 +234,13 @@ public:
                 case ENODATA:   return EIoResult::NoData;
                 case EREMOTEIO:   return EIoResult::RemoteIOError;
                 case ENODEV:    return EIoResult::NoDevice;
-                default: Y_FAIL_S(PDiskInfo << " unexpected error in " << info << ", error# " << -ret
-                                 << " strerror# " << strerror(-ret));
+                case ENOSPC:    return EIoResult::NoSpaceLeft;
+                case EDQUOT:    return EIoResult::QuotaExceeded;
+                case EROFS:     return EIoResult::ReadOnlyFilesystem;
+                case EFBIG:     return EIoResult::FileTooBig;
+                default:
+                    Y_UNUSED(info);
+                    return EIoResult::IOError;
             }
         } else {
             return EIoResult::Ok;
@@ -559,8 +564,14 @@ public:
                 case EILSEQ:    return EIoResult::InvalidSequence;
                 case ENODATA:   return EIoResult::NoData;
                 case ENOSPC:    return EIoResult::NoSpaceLeft;
-                default: Y_FAIL_S(PDiskInfo << " unexpected error in " << info << ", error# " << -ret
-                                 << " strerror# " << strerror(-ret));
+                case EREMOTEIO: return EIoResult::RemoteIOError;
+                case ENODEV:    return EIoResult::NoDevice;
+                case EDQUOT:    return EIoResult::QuotaExceeded;
+                case EROFS:     return EIoResult::ReadOnlyFilesystem;
+                case EFBIG:     return EIoResult::FileTooBig;
+                default:
+                    Y_UNUSED(info);
+                    return EIoResult::IOError;
             }
         } else {
             return EIoResult::Ok;

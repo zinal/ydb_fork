@@ -51,6 +51,9 @@ struct TKeeperParams {
     // Small disk
     bool SeparateCommonLog = true;
 
+    // FileSet keeps a static log part even when no static VDisk is present.
+    bool AlwaysReserveStaticLog = false;
+
     // Free chunk permille that triggers Cyan color (e.g. 100 is 10%). Between 130 (default) and 13.
     // EnableTightPDiskSpaceColors uses 30 (3%) and TightSpaceColorFloors.
     ui32 ChunkBaseLimit = 130;

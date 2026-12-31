@@ -11,6 +11,7 @@ TEST_SRCS(
     test_tablet_channel_migration.py
     test_vdisks.py
     test_other.py
+    test_fileset_pdisk.py
 )
 
 IF (SANITIZER_TYPE)

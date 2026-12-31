@@ -60,6 +60,17 @@ void DetectFileParameters(TString path, ui64 &outDiskSizeBytes, bool &outIsBlock
                     ythrow yexception() << "Can't get device size, errno# " << errno << ", strerror(errno)# "
                         << strerror(errno) << Endl;
                 }
+            } else if (S_ISDIR(stats.st_mode)) {
+                outIsBlockDevice = false;
+                outDiskSizeBytes = 0;
+                TString unformatted = path + "/unformatted";
+                TString system = path + "/system";
+                struct stat nested;
+                if (stat(unformatted.c_str(), &nested) == 0) {
+                    outDiskSizeBytes = nested.st_size;
+                } else if (stat(system.c_str(), &nested) == 0) {
+                    outDiskSizeBytes = 8ull << 30;
+                }
             } else {
                 ythrow yexception() << "Unknown file type - neither file nor block device" << Endl;
             }

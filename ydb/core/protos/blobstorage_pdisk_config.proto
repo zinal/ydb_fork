@@ -111,4 +111,21 @@ message TPDiskConfig {
     // Takes effect only when the disk is formatted; the resulting size is persisted in the format
     // record, so changing or removing this option later has no effect on an already formatted disk.
     optional uint32 PhysicalChunkSize = 2013;
+
+    // FileSet PDisk settings. Used only when the PDisk path is a directory.
+    optional TFileSetConfig FileSet = 2014;
+}
+
+message TFileSetConfig {
+    optional uint64 LogicalSize = 1;          // Format only. Default: filesystem size at format time.
+    optional uint32 LogPoolChunks = 2;        // Format only. Default: from expected_slot_count, at least 8.
+    optional uint64 MetadataSize = 3;         // Format only. Default: 32 MiB, rounded up to whole chunks.
+    optional uint64 PhysicalLimit = 4;        // Bytes, including fixed files. Takes effect on PDisk restart.
+    optional uint64 FilesystemReserve = 5;    // Default: 5 %, at least 512 MiB. Restart.
+    optional uint32 SpaceWeight = 6;          // Default: 1. Restart.
+    optional uint32 ReadyChunksMin = 7;       // Cannot be set below 12.
+    optional uint32 ReadyChunksMax = 8;
+    optional uint32 CreateBatchMax = 9;       // Default: 8 files.
+    optional uint32 CreateParallelSyncs = 10; // Default: 1.
+    optional bool AllowUnsupportedFilesystem = 11; // Tests only.
 };

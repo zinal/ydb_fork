@@ -98,6 +98,12 @@ SRCS(
     blobstorage_pdisk_params.cpp
     # Used by VDisk writers and readers to build and check sectors themselves; standalone like the params.
     blobstorage_pdisk_format_context.cpp
+    blobstorage_pdisk_fileset.cpp
+    blobstorage_pdisk_fileset_format.cpp
+    blobstorage_pdisk_fileset_ops.cpp
+    blobstorage_pdisk_fileset_broker.cpp
+    blobstorage_pdisk_fileset_broker_actor.cpp
+    blobstorage_pdisk_fileset_pool.cpp
 )
 
 END()

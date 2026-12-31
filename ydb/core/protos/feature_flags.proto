@@ -595,4 +595,8 @@ message TFeatureFlags {
     // Enable only after all DataShards support retryable immediate and volatile commits.
     // Requires EnableDataShardUncommittedWriteSeqNum and EnableDataShardLocksTransferOnSplit.
     optional bool EnableCommitRetry = 449 [default = false];
+
+    // Guards formatting a FileSet directory when a PDisk starts. Opening an already
+    // formatted FileSet, MetadataOnly reads, and command-line disk tools do not need it.
+    optional bool EnableFileSetPDisk = 450 [default = false];
 }

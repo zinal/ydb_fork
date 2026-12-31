@@ -385,14 +385,23 @@ public:
 
 class TCompletionSignal : public TCompletionAction {
     TSignalEvent *Event;
+    EIoResult *ResultOut = nullptr;
 
 public:
-    TCompletionSignal(TSignalEvent *event)
+    TCompletionSignal(TSignalEvent *event, EIoResult *resultOut = nullptr)
         : Event(event)
+        , ResultOut(resultOut)
     {}
+
+    bool CanHandleResult() const override {
+        return true;
+    }
 
     void Exec(TActorSystem *actorSystem) override {
         Y_UNUSED(actorSystem);
+        if (ResultOut) {
+            *ResultOut = Result;
+        }
         Event->Signal();
         delete this;
     }

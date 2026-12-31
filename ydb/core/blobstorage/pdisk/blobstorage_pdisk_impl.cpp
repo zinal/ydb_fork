@@ -1,4 +1,7 @@
 #include "blobstorage_pdisk_impl.h"
+#include "blobstorage_pdisk_fileset.h"
+#include "blobstorage_pdisk_fileset_broker.h"
+#include "blobstorage_pdisk_fileset_format.h"
 
 #include "blobstorage_pdisk_chunk_id_formatter.h"
 #include "blobstorage_pdisk_completion_impl.h"
@@ -245,6 +248,32 @@ TCheckDiskFormatResult TPDisk::ReadChunk0Format(ui8* formatSectors, const NPDisk
             isBad[i] = !diskFormat.IsHashOk(FormatSectorSize);
             if (!isBad[i]) {
                 Format.UpgradeFrom(diskFormat);
+                if (IsFileSetFormat(Format)) {
+                    alignas(16) ui8 sectorCopy[FormatSectorSize];
+                    cypher.StartMessage(footer->Nonce);
+                    cypher.Encrypt(sectorCopy, formatSector, FormatSectorSize - sizeof(TDataSectorFooter));
+                    TFileSetLayout layout;
+                    if (!ReadFileSetLayout(sectorCopy, layout)) {
+                        isBad[i] = true;
+                        isBadPresent = true;
+                        continue;
+                    }
+                    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+                        TFileSetGeometry geometry;
+                        geometry.ChunkSize = Format.ChunkSize;
+                        geometry.SystemChunks = layout.SystemChunks;
+                        geometry.LogChunks = layout.LogChunks;
+                        geometry.MetadataChunks = layout.MetadataChunks;
+                        geometry.TotalChunks = Format.DiskSizeChunks();
+                        geometry.SystemFileSize = layout.SystemFileSize;
+                        if (TString layoutError = ctl->ValidateLayout(geometry)) {
+                            isBad[i] = true;
+                            isBadPresent = true;
+                            continue;
+                        }
+                        ctl->SetLayout(geometry);
+                    }
+                }
                 if (Format.IsErasureEncodeUserChunks()) {
                     YDB_LOG_P_LOG(PRI_ERROR, "Read from disk Format has FormatFlagErasureEncodeUserChunks set, but current version of PDisk can't work with it",
                         {"marker", "BPD80"},
@@ -339,7 +368,62 @@ bool TPDisk::CheckFormatComplete() {
 
 void TPDisk::InitFreeChunks() {
     TGuard<TMutex> guard(StateMutex);
-    for (ui32 i = 0; i < ChunkState.size(); ++i) {
+    ui32 firstUserChunk = 0;
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        const auto& geometry = ctl->GetGeometry();
+        firstUserChunk = geometry.SystemChunks + geometry.LogChunks + geometry.MetadataChunks;
+        Keeper.SetFileSetLogRange(geometry.SystemChunks, geometry.SystemChunks + geometry.LogChunks);
+        for (ui32 i = geometry.SystemChunks; i < geometry.SystemChunks + geometry.LogChunks && i < ChunkState.size(); ++i) {
+            if (ChunkState[i].OwnerId == OwnerUnallocated) {
+                Keeper.InitialPushLogFree(i);
+            }
+        }
+        if (!FileSetOps) {
+            FileSetOps.Reset(new TFileSetOps(Cfg->GetDevicePath()));
+        }
+        FileSetOps->SetGeometry(geometry);
+        FileSetOps->StartWorker();
+        TVector<ui32> owned;
+        for (ui32 i = firstUserChunk; i < ChunkState.size(); ++i) {
+            if (IsOwnerUser(ChunkState[i].OwnerId)) {
+                owned.push_back(i);
+            }
+        }
+        guard.Release();
+        TString reconcileError;
+        FileSetOps->RunSync([&]() {
+            reconcileError = FileSetOps->Reconcile(owned, Cfg->ReadOnly);
+            if (!reconcileError) {
+                for (ui32 idx : FileSetOps->ReadyChunks()) {
+                    ctl->OpenChunk(idx);
+                }
+            }
+        });
+        TGuard<TMutex> readyGuard(StateMutex);
+        if (reconcileError) {
+            ErrorStr = reconcileError;
+            YDB_LOG_P_LOG(PRI_ERROR, reconcileError,
+                {"marker", "BPD01"});
+        }
+        for (ui32 idx : FileSetOps->ReadyChunks()) {
+            if (idx < ChunkState.size() && ChunkState[idx].OwnerId == OwnerUnallocated
+                    && FileSetQueuedReady.insert(idx).second) {
+                Keeper.InitialPushFree(idx);
+            }
+        }
+        const ui64 fixedBytes = geometry.SystemFileSize
+            + ui64(geometry.LogChunks + geometry.MetadataChunks) * geometry.ChunkSize;
+        TFilesystemSpaceBroker::Instance().Register(PCtx->PDiskId, Cfg->GetDevicePath(),
+            geometry.ChunkSize, fixedBytes, 0, 1);
+        TFilesystemSpaceBroker::Instance().UpdateUsage(PCtx->PDiskId, owned.size(),
+            FileSetOps->ReadyCount(), 0,
+            geometry.TotalChunks > firstUserChunk + owned.size() + FileSetOps->ReadyCount()
+                ? geometry.TotalChunks - firstUserChunk - owned.size() - FileSetOps->ReadyCount()
+                : 0,
+            0);
+        return;
+    }
+    for (ui32 i = firstUserChunk; i < ChunkState.size(); ++i) {
         if (ChunkState[i].OwnerId == OwnerUnallocated) {
             Keeper.InitialPushFree(i);
         } else if (ChunkState[i].OwnerId == OwnerUnallocatedTrimmed) {
@@ -414,6 +498,19 @@ void TPDisk::Stop() {
         {"marker", "BPD01"},
         {"ownerInfo", StartupOwnerInfo()});
 
+    if (BlockDevice && BlockDevice->GetFileSetControl()) {
+        TGuard<TMutex> stateGuard(StateMutex);
+        for (auto& item : FileSetWaiters.Drain()) {
+            if (item.Charged) {
+                Keeper.ReleaseCharge(item.Owner, item.Count);
+            }
+            ReplyFileSetReserve(item, NKikimrProto::CORRUPTED, {}, "PDisk stopped");
+        }
+        if (FileSetOps) {
+            FileSetOps->StopWorker();
+        }
+        TFilesystemSpaceBroker::Instance().Unregister(PCtx->PDiskId);
+    }
     StopDeviceIo(false);
 
     // BlockDevice is stopped, the data will NOT hit the disk.
@@ -1342,7 +1439,8 @@ TVector<TChunkIdx> TPDisk::LockChunksForOwner(TOwner owner, const ui32 count, TS
     // chunkIdx = 0 is deprecated and will not be soon removed
     TGuard<TMutex> guard(StateMutex);
 
-    const ui32 sharedFree = Keeper.GetFreeChunkCount() - 1;
+    const ui32 freeCount = Keeper.GetFreeChunkCount();
+    const ui32 sharedFree = freeCount ? freeCount - 1 : 0;
     i64 ownerFree = Keeper.GetOwnerFree(owner, false);
     double occupancy;
     auto color = Keeper.EstimateSpaceColor(owner, count, &occupancy);
@@ -1369,7 +1467,7 @@ TVector<TChunkIdx> TPDisk::LockChunksForOwner(TOwner owner, const ui32 count, TS
         return {};
     }
 
-    if (sharedFree <= count || color == NKikimrBlobStorage::TPDiskSpaceColor::BLACK) {
+    if (freeCount == 0 || sharedFree <= count || color == NKikimrBlobStorage::TPDiskSpaceColor::BLACK) {
         makeError("");
         return {};
     }
@@ -1378,6 +1476,11 @@ TVector<TChunkIdx> TPDisk::LockChunksForOwner(TOwner owner, const ui32 count, TS
     if (chunks.empty()) {
         makeError("PopOwnerFreeChunks failed");
         return {};
+    }
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        for (TChunkIdx chunkIdx : chunks) {
+            ctl->OpenChunk(chunkIdx);
+        }
     }
 
     for (TChunkIdx chunkIdx : chunks) {
@@ -1597,9 +1700,14 @@ TVector<TChunkIdx> TPDisk::AllocateChunkForOwner(const TRequestBase *req, const 
     TGuard<TMutex> guard(StateMutex);
     Y_VERIFY_DEBUG_S(IsOwnerUser(req->Owner), PCtx->PDiskLogPrefix);
 
-    const ui32 sharedFree = Keeper.GetFreeChunkCount() - 1;
+    const ui32 freeCount = Keeper.GetFreeChunkCount();
+    const ui32 sharedFree = freeCount ? freeCount - 1 : 0;
     i64 ownerFree = Keeper.GetOwnerFree(req->Owner, false);
-    Keeper.SetAllocationReserves(SystemReserveChunks, MaintenanceReserveChunks);
+    const ui64 configuredReserve = SystemReserveChunks;
+    const ui64 systemReserve = (BlockDevice && BlockDevice->GetFileSetControl())
+        ? Max(configuredReserve, ui64(3))
+        : configuredReserve;
+    Keeper.SetAllocationReserves(systemReserve, MaintenanceReserveChunks);
     const ui64 purposeHeadroom = Keeper.GetAllocationHeadroom(req->Owner, purpose);
     double occupancy;
     auto color = Keeper.EstimateAllocationColor(req->Owner, count, forHousekeeping, &occupancy);
@@ -1631,9 +1739,14 @@ TVector<TChunkIdx> TPDisk::AllocateChunkForOwner(const TRequestBase *req, const 
     // The colour has to stay strictly better than the caller's bound. With the default
     // BLACK this is exactly the historical `color == BLACK` test, since no colour is
     // worse than BLACK.
-    if (sharedFree <= count || color >= refuseAtColor || count > purposeHeadroom) {
+    if (freeCount == 0 || sharedFree <= count || color >= refuseAtColor || count > purposeHeadroom) {
         *RefusedByPurpose[size_t(purpose)] += count;
         makeError("");
+        return {};
+    }
+
+    if (BlockDevice && BlockDevice->GetFileSetControl() && freeCount < count + 3) {
+        makeError("FileSet implicit allocation needs 3 READY chunks left");
         return {};
     }
 
@@ -1642,6 +1755,9 @@ TVector<TChunkIdx> TPDisk::AllocateChunkForOwner(const TRequestBase *req, const 
         *RefusedByPurpose[size_t(purpose)] += count;
         makeError("PopOwnerFreeChunks failed");
         return {};
+    }
+    for (TChunkIdx chunkIdx : chunks) {
+        FileSetQueuedReady.erase(chunkIdx);
     }
 
     const ui32 dataChunkSizeSectors = Format.ChunkSize / Format.SectorSize;
@@ -1677,6 +1793,160 @@ TVector<TChunkIdx> TPDisk::AllocateChunkForOwner(const TRequestBase *req, const 
     return chunks;
 }
 
+ui32 TPDisk::GetFileSetUsedChunks() const {
+    ui32 used = 0;
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        const auto& geometry = ctl->GetGeometry();
+        const ui32 firstUser = geometry.SystemChunks + geometry.LogChunks + geometry.MetadataChunks;
+        for (ui32 i = firstUser; i < ChunkState.size(); ++i) {
+            if (IsOwnerUser(ChunkState[i].OwnerId)) {
+                ++used;
+            }
+        }
+    }
+    return used;
+}
+
+ui32 TPDisk::GetFileSetAvailableChunks() const {
+    const ui32 pool = FileSetEffectivePool ? FileSetEffectivePool : ui32(Keeper.GetUserChunkPoolSize());
+    const ui32 used = GetFileSetUsedChunks() + FileSetWaiters.ChargedChunks();
+    return pool > used ? pool - used : 0;
+}
+
+bool TPDisk::AdmitFileSetReservation(TOwner owner, ui32 count, bool forHousekeeping,
+        NKikimrBlobStorage::TPDiskSpaceColor::E refuseAtColor, EAllocationPurpose purpose,
+        NKikimrBlobStorage::TPDiskSpaceColor::E *estimatedColor, TString& errorReason)
+{
+    const ui32 available = GetFileSetAvailableChunks();
+    const ui64 configuredReserve = SystemReserveChunks;
+    Keeper.SetAllocationReserves(Max(configuredReserve, ui64(3)), MaintenanceReserveChunks);
+    const ui64 purposeHeadroom = Keeper.GetAllocationHeadroom(owner, purpose);
+    double occupancy;
+    auto color = Keeper.EstimateAllocationColor(owner, count, forHousekeeping, &occupancy);
+    if (estimatedColor) {
+        *estimatedColor = color;
+    }
+    if (available < count || color >= refuseAtColor || count > purposeHeadroom) {
+        errorReason = "FileSet admission refused";
+        return false;
+    }
+    return Keeper.ChargeOwner(owner, count, errorReason);
+}
+
+TVector<TChunkIdx> TPDisk::GrantFileSetReadyChunks(TOwner owner, ui32 count, TString& errorReason) {
+    TVector<TChunkIdx> chunks = Keeper.PopReadyChunks(count, errorReason);
+    if (chunks.empty()) {
+        return {};
+    }
+    for (TChunkIdx chunkIdx : chunks) {
+        FileSetQueuedReady.erase(chunkIdx);
+    }
+    const ui32 dataChunkSizeSectors = Format.ChunkSize / Format.SectorSize;
+    for (TChunkIdx chunkIdx : chunks) {
+        ui64 chunkNonce = SysLogRecord.Nonces.Value[NonceData];
+        SysLogRecord.Nonces.Value[NonceData] += dataChunkSizeSectors;
+        TChunkState &state = ChunkState[chunkIdx];
+        state.Nonce = chunkNonce;
+        if (ChunkNonces) {
+            ChunkNonces->Set(chunkIdx, chunkNonce);
+        }
+        state.CurrentNonce = chunkNonce;
+        state.OwnerId = owner;
+        state.CommitState = TChunkState::DATA_RESERVED;
+        Mon.UncommitedDataChunks->Inc();
+    }
+    return chunks;
+}
+
+void TPDisk::ReplyFileSetReserve(const TFileSetWaitingReservation& item, NKikimrProto::EReplyStatus status,
+        const TVector<TChunkIdx>& chunks, const TString& error)
+{
+    TString errorCopy = error;
+    auto result = NActors::MakeEventUnique<NPDisk::TEvChunkReserveResult>(status,
+            status == NKikimrProto::OUT_OF_SPACE
+                ? NotEnoughDiskSpaceStatusFlags(item.Owner, EOwnerGroupType::Dynamic)
+                : 0,
+            errorCopy);
+    result->ChunkIds = chunks;
+    if (status == NKikimrProto::OK && !Format.IsPlainDataChunks()) {
+        for (TChunkIdx chunkIdx : chunks) {
+            result->ChunkNonces.push_back(ChunkState[chunkIdx].Nonce);
+        }
+    }
+    result->StatusFlags = GetStatusFlags(item.Owner, EOwnerGroupType::Dynamic);
+    result->Headroom = Keeper.GetSpaceHeadroom(item.Owner);
+    PCtx->ActorSystem->Send(item.Sender, result.release(), 0, item.Cookie);
+    Mon.ChunkReserve.CountResponse();
+}
+
+void TPDisk::ServiceFileSetWaiters() {
+    const TInstant now = TInstant::Now();
+    auto& items = FileSetWaiters.Items();
+    for (size_t i = 0; i < items.size(); ) {
+        auto item = items[i];
+        if (now >= item.Deadline) {
+            if (item.Charged) {
+                Keeper.ReleaseCharge(item.Owner, item.Count);
+            }
+            ReplyFileSetReserve(item, NKikimrProto::OUT_OF_SPACE, {}, "FileSet reservation timed out");
+            items.erase(items.begin() + i);
+            continue;
+        }
+        if (Keeper.GetFreeChunkCount() < item.Count) {
+            ++i;
+            continue;
+        }
+        TString error;
+        TVector<TChunkIdx> chunks = GrantFileSetReadyChunks(item.Owner, item.Count, error);
+        if (chunks.empty()) {
+            ++i;
+            continue;
+        }
+        ReplyFileSetReserve(item, NKikimrProto::OK, chunks, {});
+        items.erase(items.begin() + i);
+    }
+}
+
+void TPDisk::ApplyFileSetPoolDamping() {
+    if (!FileSetOps || !BlockDevice || !BlockDevice->GetFileSetControl()) {
+        return;
+    }
+    const auto grant = TFilesystemSpaceBroker::Instance().GetGrant(PCtx->PDiskId);
+    const ui32 occupied = GetFileSetUsedChunks() + FileSetOps->ReadyCount();
+    const ui32 current = FileSetEffectivePool ? FileSetEffectivePool : ui32(Keeper.GetUserChunkPoolSize());
+    const ui32 next = DampFileSetPool(current, grant.RawPool ? grant.RawPool : current, occupied);
+    if (next == current) {
+        FileSetEffectivePool = current;
+        return;
+    }
+    const bool shrunk = next < current;
+    if (shrunk) {
+        for (auto& item : FileSetWaiters.Items()) {
+            if (item.Charged) {
+                Keeper.ReleaseCharge(item.Owner, item.Count);
+                item.Charged = false;
+            }
+        }
+    }
+    Keeper.ResizeUserPool(next);
+    FileSetEffectivePool = next;
+    if (shrunk) {
+        auto pending = FileSetWaiters.Drain();
+        for (auto item : pending) {
+            TString error;
+            NKikimrBlobStorage::TPDiskSpaceColor::E color;
+            if (!AdmitFileSetReservation(item.Owner, item.Count, item.ForHousekeeping,
+                    static_cast<NKikimrBlobStorage::TPDiskSpaceColor::E>(item.RefuseAtColor),
+                    item.Purpose, &color, error)) {
+                ReplyFileSetReserve(item, NKikimrProto::OUT_OF_SPACE, {}, error);
+                continue;
+            }
+            item.Charged = true;
+            FileSetWaiters.Push(item);
+        }
+    }
+}
+
 void TPDisk::ChunkReserve(TChunkReserve &evChunkReserve) {
     TStringStream errorReason;
     TGuard<TMutex> guard(StateMutex);
@@ -1684,6 +1954,59 @@ void TPDisk::ChunkReserve(TChunkReserve &evChunkReserve) {
     std::unique_ptr<NPDisk::TEvChunkReserveResult> result;
     TString allocateError;
     NKikimrBlobStorage::TPDiskSpaceColor::E estimatedColor = NKikimrBlobStorage::TPDiskSpaceColor::GREEN;
+    if (BlockDevice && BlockDevice->GetFileSetControl()) {
+        if (!AdmitFileSetReservation(evChunkReserve.Owner, evChunkReserve.SizeChunks, evChunkReserve.ForHousekeeping,
+                evChunkReserve.RefuseAtColor, evChunkReserve.Purpose, &estimatedColor, allocateError)) {
+            result = NActors::MakeEventUnique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OUT_OF_SPACE,
+                    NotEnoughDiskSpaceStatusFlags(evChunkReserve.Owner, evChunkReserve.OwnerGroupType),
+                    allocateError);
+            result->Headroom = Keeper.GetSpaceHeadroom(evChunkReserve.Owner);
+            result->EstimatedColor = estimatedColor;
+            guard.Release();
+            PCtx->ActorSystem->Send(evChunkReserve.Sender, result.release(), 0, evChunkReserve.Cookie);
+            Mon.ChunkReserve.CountResponse();
+            return;
+        }
+        const bool canGrantNow = Keeper.GetFreeChunkCount() >= evChunkReserve.SizeChunks
+            && !FileSetWaiters.HasBetterOrEqualWaiter(evChunkReserve.Purpose);
+        if (canGrantNow) {
+            TVector<TChunkIdx> chunks = GrantFileSetReadyChunks(evChunkReserve.Owner, evChunkReserve.SizeChunks, allocateError);
+            if (!chunks.empty()) {
+                result = NActors::MakeEventUnique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OK, 0);
+                result->ChunkIds = std::move(chunks);
+                if (!Format.IsPlainDataChunks()) {
+                    for (TChunkIdx chunkIdx : result->ChunkIds) {
+                        result->ChunkNonces.push_back(ChunkState[chunkIdx].Nonce);
+                    }
+                }
+                result->StatusFlags = GetStatusFlags(evChunkReserve.Owner, evChunkReserve.OwnerGroupType);
+                result->Headroom = Keeper.GetSpaceHeadroom(evChunkReserve.Owner);
+                result->EstimatedColor = estimatedColor;
+                guard.Release();
+                PCtx->ActorSystem->Send(evChunkReserve.Sender, result.release(), 0, evChunkReserve.Cookie);
+                Mon.ChunkReserve.CountResponse();
+                return;
+            }
+        }
+        TFileSetWaitingReservation wait;
+        wait.Sender = evChunkReserve.Sender;
+        wait.Cookie = evChunkReserve.Cookie;
+        wait.Owner = evChunkReserve.Owner;
+        wait.OwnerRound = evChunkReserve.OwnerRound;
+        wait.Count = evChunkReserve.SizeChunks;
+        wait.ForHousekeeping = evChunkReserve.ForHousekeeping;
+        wait.RefuseAtColor = evChunkReserve.RefuseAtColor;
+        wait.Purpose = evChunkReserve.Purpose;
+        wait.Deadline = TInstant::Now() + TDuration::Seconds(5);
+        wait.Charged = true;
+        FileSetWaiters.Push(wait);
+        if (FileSetOps) {
+            FileSetOps->Post([this]() {
+                FileSetOps->EnsureReadyPool(FileSetOps->ReadyMinimum());
+            });
+        }
+        return;
+    }
     TVector<TChunkIdx> chunks = AllocateChunkForOwner(&evChunkReserve, evChunkReserve.SizeChunks, allocateError,
         evChunkReserve.ForHousekeeping, evChunkReserve.RefuseAtColor, &estimatedColor, evChunkReserve.Purpose);
     errorReason << allocateError;
@@ -1912,8 +2235,16 @@ void TPDisk::WhiteboardReport(TWhiteboardReport &whiteboardReport) {
     TEvWhiteboardReportResult *reportResult = whiteboardReport.Response.Release();
     {
         TGuard<TMutex> guard(StateMutex);
-        const ui64 totalSize = Format.DiskSize;
-        const ui64 availableSize = (ui64)Format.ChunkSize * Keeper.GetFreeChunkCount();
+        ui64 totalSize = Format.DiskSize;
+        ui64 availableSize = (ui64)Format.ChunkSize * Keeper.GetFreeChunkCount();
+        if (BlockDevice && BlockDevice->GetFileSetControl()) {
+            const auto& geometry = BlockDevice->GetFileSetControl()->GetGeometry();
+            const ui64 fixedBytes = geometry.SystemFileSize
+                + ui64(geometry.LogChunks + geometry.MetadataChunks) * geometry.ChunkSize;
+            const ui32 pool = FileSetEffectivePool ? FileSetEffectivePool : ui32(Keeper.GetUserChunkPoolSize());
+            totalSize = fixedBytes + ui64(pool) * Format.ChunkSize;
+            availableSize = ui64(Format.ChunkSize) * GetFileSetAvailableChunks();
+        }
         const ui32 numActiveSlots = GetNumActiveSlots();
         const i64 expectedOwnerSize = GetExpectedOwnerSizeInChunks();
         // A sub-chunk size selects fair share in the keeper; report the same quota mode.
@@ -1922,6 +2253,7 @@ void TPDisk::WhiteboardReport(TWhiteboardReport &whiteboardReport) {
         if (*Mon.PDiskBriefState != TPDiskMon::TPDisk::Error) {
             *Mon.FreeSpaceBytes = availableSize;
             *Mon.UsedSpaceBytes = totalSize - availableSize;
+            *Mon.TotalSpaceBytes = totalSize;
         } else {
             // If disk is in Error State, show its total and used space as 32KiB (format size)
             *Mon.FreeSpaceBytes = 0;
@@ -2014,7 +2346,7 @@ void TPDisk::WhiteboardReport(TWhiteboardReport &whiteboardReport) {
 
         NKikimrBlobStorage::TPDiskMetrics& pDiskMetrics = *reportResult->DiskMetrics->Record.AddPDisksMetrics();
         pDiskMetrics.SetPDiskId(PCtx->PDiskId);
-        pDiskMetrics.SetTotalSize(Format.DiskSize);
+        pDiskMetrics.SetTotalSize(totalSize);
         pDiskMetrics.SetAvailableSize(availableSize);
         pDiskMetrics.SetUserChunkPoolSize(ui64(Keeper.GetUserChunkPoolSize()) * Format.ChunkSize);
         pdiskState.SetUserChunkPoolSize(pDiskMetrics.GetUserChunkPoolSize());
@@ -2098,7 +2430,10 @@ struct TPDisk::TCompactionArbiterSpace : TCompactionArbiter::ISpace {
 
     bool Fits(TOwner owner, ui32 chunks) const override {
         // The test AllocateChunkForOwner() applies to the housekeeping reservation the leased compaction makes.
-        const ui32 sharedFree = PDisk.Keeper.GetFreeChunkCount() - 1;
+        const ui32 freeCount = PDisk.BlockDevice && PDisk.BlockDevice->GetFileSetControl()
+            ? PDisk.GetFileSetAvailableChunks()
+            : PDisk.Keeper.GetFreeChunkCount();
+        const ui32 sharedFree = freeCount ? freeCount - 1 : 0;
         double occupancy;
         const TColor::E color = PDisk.Keeper.EstimateAllocationColor(owner, chunks, true, &occupancy);
         // Housekeeping is Maintenance, which the allocation reserves do not hold back.
@@ -2122,7 +2457,11 @@ void TPDisk::ProcessCompactionBidder(TCompactionBidder& req) {
 }
 
 void TPDisk::UpdateCompactionArbiter() {
-    Keeper.SetAllocationReserves(SystemReserveChunks, MaintenanceReserveChunks);
+    const ui64 configuredReserve = SystemReserveChunks;
+    const ui64 systemReserve = (BlockDevice && BlockDevice->GetFileSetControl())
+        ? Max(configuredReserve, ui64(3))
+        : configuredReserve;
+    Keeper.SetAllocationReserves(systemReserve, MaintenanceReserveChunks);
     for (size_t i = 0; i < size_t(EAllocationPurpose::Count); ++i) {
         *HeadroomByPurpose[i] = Min<ui64>(Keeper.GetFreeChunkCount(),
             Keeper.GetWorstAllocationHeadroom(EAllocationPurpose(i)));
@@ -2248,11 +2587,29 @@ void TPDisk::WriteApplyFormatRecord(TDiskFormat format, const TKey &mainKey) {
             Y_VERIFY_S((ui8*)formatMagicEnd - (ui8*)formatBegin <= (intptr_t)sizeof(format), PCtx->PDiskLogPrefix);
             Fill(formatBegin, formatMagicEnd, MagicIncompleteFormat);
         }
-        formatWriter.Write(&format, sizeof(TDiskFormat), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
+        alignas(16) ui8 sector[FormatSectorSize];
+        memset(sector, 0, sizeof(sector));
+        memcpy(sector, &format, sizeof(TDiskFormat));
+        if (IsFileSetFormat(format) || (BlockDevice && BlockDevice->GetFileSetControl())) {
+            TFileSetLayout layout;
+            layout.SystemChunks = format.SystemChunkCount;
+            layout.LogChunks = DefaultFileSetLogChunks(Cfg->ExpectedSlotCount ? Cfg->ExpectedSlotCount : 2);
+            layout.MetadataChunks = 1;
+            layout.SystemFileSize = FileSetSystemFileSize(format);
+            layout.SetHash();
+            WriteFileSetLayout(sector, layout);
+            formatWriter.Write(sector, Format.SectorPayloadSize(), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
+        } else {
+            formatWriter.Write(&format, sizeof(TDiskFormat), TReqId(TReqId::WriteApplyFormatRecordWrite, 0), {});
+        }
         TSignalEvent doneEvent;
+        EIoResult writeResult = EIoResult::Unknown;
         formatWriter.Flush(TReqId(TReqId::WriteApplyFormatRecordFlush, 0), {},
-                new TCompletionSignal(&doneEvent));
+                new TCompletionSignal(&doneEvent, &writeResult));
         doneEvent.WaitI();
+        if (writeResult != EIoResult::Ok) {
+            ythrow yexception() << "Failed to write format record, result# " << writeResult;
+        }
     }
 
     Format = originalFormat;
@@ -2276,6 +2633,9 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
     format.ChunkSize = physicalChunkSizeBytes
         ? *physicalChunkSizeBytes
         : SystemChunkSize(format, userAccessibleChunkSizeBytes, sectorSizeBytes);
+    if (BlockDevice && BlockDevice->GetFileSetControl()) {
+        format.FormatFlags |= FormatFlagFileSet;
+    }
     format.Guid = diskGuid;
     format.ChunkKey = chunkKey;
     format.LogKey = logKey;
@@ -2293,6 +2653,16 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
     ui64 firstSectorIdx = format.FirstSysLogSectorIdx();
     ui64 endSectorIdx = firstSectorIdx + format.SysLogSectorCount * ReplicationFactor;
     format.SystemChunkCount = (endSectorIdx * format.SectorSize + format.ChunkSize - 1) / format.ChunkSize;
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        TFileSetGeometry geometry;
+        geometry.ChunkSize = format.ChunkSize;
+        geometry.SystemChunks = format.SystemChunkCount;
+        geometry.LogChunks = DefaultFileSetLogChunks(Cfg->ExpectedSlotCount ? Cfg->ExpectedSlotCount : 2);
+        geometry.MetadataChunks = 1;
+        geometry.TotalChunks = format.DiskSizeChunks();
+        geometry.SystemFileSize = FileSetSystemFileSize(format);
+        ctl->SetLayout(geometry);
+    }
     // Check disk size
     {
         ui32 diskSizeChunks = format.DiskSizeChunks();
@@ -2329,6 +2699,22 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
             {"trimSpeedMBps", diskSizeBytes / 1'000'000u / trimDurationSec});
     }
 
+    if (metadata) {
+        const ui64 metadataSize = metadata->size();
+        const ui32 half = format.ChunkSize / (2 * format.SectorSize);
+        const ui32 slotSize = half * format.SectorSize - sizeof(TMetadataHeader);
+        const ui32 numSlotsRequired = Max<ui32>(1, (metadataSize + slotSize - 1) / slotSize);
+        const ui64 requiredBytes = 2 * Cfg->MaxMetadataMegabytes * 1_MB;
+        const ui32 metadataChunks = Max<ui32>(1, (requiredBytes + format.ChunkSize - 1) / format.ChunkSize);
+        const ui32 slotsAvailable = metadataChunks * 2;
+        if (numSlotsRequired > slotsAvailable / 2) {
+            ythrow yexception() << "Metadata does not fit: size# " << metadataSize
+                << " slotsRequired# " << numSlotsRequired
+                << " slotsAvailable# " << slotsAvailable
+                << " chunkSize# " << format.ChunkSize;
+        }
+    }
+
     // Write and apply format record with magic in first bytes
     format.SetFormatInProgress(true);
     format.SetHash();
@@ -2337,7 +2723,9 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
     if (metadata) {
         // Prepare chunks for metadata, if needed.
         InitFormattedMetadata();
-        WriteMetadataSync(std::move(*metadata), format);
+        if (!WriteMetadataSync(std::move(*metadata), format)) {
+            ythrow yexception() << "Failed to write metadata while formatting";
+        }
     }
 
     // Prepare initial SysLogRecord
@@ -2372,6 +2760,12 @@ void TPDisk::WriteDiskFormat(ui64 diskSizeBytes, ui32 sectorSizeBytes, ui32 user
     format.SetFormatInProgress(false);
     format.SetHash();
     WriteApplyFormatRecord(format, mainKey);
+
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        if (ctl->RemoveUnformatted() != 0) {
+            ythrow yexception() << "Failed to delete FileSet unformatted file";
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -2538,9 +2932,79 @@ void TPDisk::AttachSharedUringRouter(const TYardInit& evYardInit, TEvYardInitRes
 #endif
 }
 
-void TPDisk::ReturnChunkToFreeList(TOwner owner, TChunkIdx chunkIdx) {
+bool TPDisk::IsFileSetUserChunk(TChunkIdx chunkIdx) const {
+    if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+        const auto& geometry = ctl->GetGeometry();
+        const ui32 firstUser = geometry.SystemChunks + geometry.LogChunks + geometry.MetadataChunks;
+        return chunkIdx >= firstUser;
+    }
+    return false;
+}
+
+void TPDisk::ReleaseFileSetRetiring() {
+    TGuard<TMutex> guard(StateMutex);
+    ReleaseFileSetRetiringLocked();
+}
+
+void TPDisk::ReleaseFileSetRetiringLocked() {
+    if (!FileSetOps) {
+        return;
+    }
+    TVector<TChunkIdx> remaining;
+    for (TChunkIdx chunkIdx : FileSetRetiring) {
+        if (chunkIdx < ChunkState.size() && ChunkState[chunkIdx].HasAnyOperationsInProgress()) {
+            remaining.push_back(chunkIdx);
+            continue;
+        }
+        const bool keepReady = FileSetOps->ReadyCount() < FileSetOps->ReadyMaximum();
+        FileSetOps->RunSync([&]() {
+            FileSetOps->RetireChunk(chunkIdx, keepReady);
+            if (keepReady) {
+                if (auto* ctl = BlockDevice->GetFileSetControl()) {
+                    ctl->OpenChunk(chunkIdx);
+                }
+            }
+        });
+        if (keepReady && FileSetQueuedReady.insert(chunkIdx).second) {
+            Keeper.PushFreeOwnerChunk(OwnerUnallocated, chunkIdx);
+        }
+    }
+    FileSetRetiring.swap(remaining);
+    if (FileSetOps->ReadyCount() < FileSetOps->ReadyMinimum()) {
+        FileSetOps->RunSync([&]() {
+            FileSetOps->EnsureReadyPool(FileSetOps->ReadyMinimum());
+            if (auto* ctl = BlockDevice->GetFileSetControl()) {
+                for (ui32 idx : FileSetOps->ReadyChunks()) {
+                    ctl->OpenChunk(idx);
+                }
+            }
+        });
+        for (ui32 idx : FileSetOps->ReadyChunks()) {
+            if (idx < ChunkState.size() && ChunkState[idx].OwnerId == OwnerUnallocated
+                    && ChunkState[idx].CommitState == TChunkState::FREE
+                    && FileSetQueuedReady.insert(idx).second) {
+                Keeper.PushFreeOwnerChunk(OwnerUnallocated, idx);
+            }
+        }
+    }
+}
+
+void TPDisk::ReturnChunkToFreeList(TOwner owner, TChunkIdx chunkIdx, bool waitForRestorePoint) {
     if (ChunkNonces) {
         ChunkNonces->Set(chunkIdx, 0);
+    }
+    if (waitForRestorePoint && IsFileSetUserChunk(chunkIdx)) {
+        FileSetRetiring.push_back(chunkIdx);
+        return;
+    }
+    if (IsFileSetUserChunk(chunkIdx) && FileSetOps) {
+        FileSetOps->RunSync([&]() {
+            FileSetOps->RetireChunk(chunkIdx, true);
+            if (auto* ctl = BlockDevice->GetFileSetControl()) {
+                ctl->OpenChunk(chunkIdx);
+            }
+        });
+        FileSetQueuedReady.insert(chunkIdx);
     }
     Keeper.PushFreeOwnerChunk(owner, chunkIdx);
 }
@@ -3004,13 +3468,16 @@ void TPDisk::ForceDeleteChunk(TChunkIdx chunkIdx) {
         [[fallthrough]];
     case TChunkState::LOCKED:
         [[fallthrough]];
-    case TChunkState::DATA_COMMITTED:
+    case TChunkState::DATA_COMMITTED: {
+        const bool waitForRestorePoint = state.CommitState == TChunkState::DATA_COMMITTED
+            || state.CommitState == TChunkState::DATA_ON_QUARANTINE;
         state.OwnerId = OwnerUnallocated;
         state.CommitState = TChunkState::FREE;
         state.Nonce = 0;
         state.CurrentNonce = 0;
-        ReturnChunkToFreeList(owner, chunkIdx);
+        ReturnChunkToFreeList(owner, chunkIdx, waitForRestorePoint);
         break;
+    }
     case TChunkState::DATA_COMMITTED_DELETE_IN_PROGRESS:
         [[fallthrough]];
     case TChunkState::DATA_RESERVED_DELETE_IN_PROGRESS:
@@ -3371,7 +3838,7 @@ void TPDisk::TrimAllUntrimmedChunks() {
     }
 
     while (ui32 idx = Keeper.PopUntrimmedFreeChunk()) {
-        BlockDevice->TrimSync(Format.ChunkSize, idx * Format.ChunkSize);
+        BlockDevice->TrimSync(Format.ChunkSize, ui64(idx) * ui64(Format.ChunkSize));
         Y_VERIFY_S(ChunkState[idx].OwnerId == OwnerUnallocated || ChunkState[idx].OwnerId == OwnerUnallocatedTrimmed,
                 PCtx->PDiskLogPrefix << "Unexpected ownerId# " << ui32(ChunkState[idx].OwnerId));
         ChunkState[idx].OwnerId = OwnerUnallocatedTrimmed;
@@ -4997,6 +5464,15 @@ void TPDisk::Update() {
 
     {
         TGuard<TMutex> guard(StateMutex);
+        if (FileSetRestorePointDone.exchange(false)) {
+            ReleaseFileSetRetiringLocked();
+        }
+        if (FileSetOps) {
+            TFilesystemSpaceBroker::Instance().UpdateUsage(PCtx->PDiskId, GetFileSetUsedChunks(),
+                FileSetOps->ReadyCount(), 0, 0, FileSetWaiters.ChargedChunks());
+            ApplyFileSetPoolDamping();
+            ServiceFileSetWaiters();
+        }
 
         ForsetiMaxLogBatchNsCached = ForsetiMaxLogBatchNs;
         ForsetiOpPieceSizeCached = ForsetiOpPieceSize;

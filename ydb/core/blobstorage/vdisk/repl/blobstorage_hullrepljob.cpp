@@ -975,6 +975,13 @@ namespace NKikimr {
         }
 
         void HandleYard(NPDisk::TEvChunkReserveResult::TPtr& ev) {
+            if (ev->Get()->Status == NKikimrProto::OUT_OF_SPACE) {
+                YDB_LOG_ERROR(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "PDisk refused chunk reservation, delaying replication"),
+                    {"marker", "BSVR43"},
+                    {"errorReason", ev->Get()->ErrorReason});
+                SwitchToRetriableErrorState();
+                return;
+            }
             CHECK_PDISK_RESPONSE(ReplCtx->VCtx, ev, ActorContext());
             YDB_LOG_INFO(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "reserved chunks"),
                 {"marker", "BSVR10"},
@@ -1057,6 +1064,9 @@ namespace NKikimr {
                     {"marker", "BSVR42"});
                 EStatus prevStatus = std::exchange(Status, EStatus::Working);
                 Y_DEBUG_ABORT_UNLESS(prevStatus == EStatus::WaitingForRetry);
+                if (Writer.GetState() == TReplSstStreamWriter::EState::NOT_READY) {
+                    Writer.RetryReserve();
+                }
                 Merge();
             } else {
                 ScheduleSpaceCheck();

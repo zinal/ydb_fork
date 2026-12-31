@@ -10,7 +10,11 @@ IF (OS_LINUX)
     )
     SRCS(
         aio_linux.cpp
+        aio_fileset.cpp
         file_params_linux.cpp
+        filesystem_ops.cpp
+        filesystem_ops_mock.cpp
+        fileset_lock.cpp
         uring_router.cpp
     )
 ELSE(OS_LINUX)
@@ -46,7 +50,12 @@ PEERDIR(
 SRCS(
     aio.cpp
     aio.h
+    aio_fileset.h
     aio_completion.h
+    filesystem_ops.h
+    filesystem_ops_mock.h
+    fileset_control.h
+    fileset_lock.h
     aio_map.cpp
     buffers.cpp
     buffers.h

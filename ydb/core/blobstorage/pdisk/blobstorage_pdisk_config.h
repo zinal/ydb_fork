@@ -47,6 +47,9 @@ struct TPDiskConfig : public TThrRefBase {
     // ChunkSize. Zero means derive from ChunkSize. Only used when the disk is formatted. Setting it
     // along with ChunkSize is a misconfiguration: NodeWarden warns and keeps ChunkSize.
     ui32 PhysicalChunkSize = 0;
+    ui64 FileSetLogicalSize = 0;
+    ui32 FileSetLogPoolChunks = 0;
+    ui64 FileSetMetadataSize = 0;
     ui32 SectorSize = 4 << 10;
 
     ui64 StatisticsUpdateIntervalMs = 1000;
@@ -317,6 +320,18 @@ struct TPDiskConfig : public TThrRefBase {
         }
         if (cfg->HasPhysicalChunkSize()) {
             PhysicalChunkSize = cfg->GetPhysicalChunkSize();
+        }
+        if (cfg->HasFileSet()) {
+            const auto& fileSet = cfg->GetFileSet();
+            if (fileSet.HasLogicalSize()) {
+                FileSetLogicalSize = fileSet.GetLogicalSize();
+            }
+            if (fileSet.HasLogPoolChunks()) {
+                FileSetLogPoolChunks = fileSet.GetLogPoolChunks();
+            }
+            if (fileSet.HasMetadataSize()) {
+                FileSetMetadataSize = fileSet.GetMetadataSize();
+            }
         }
         if (cfg->HasSectorSize()) {
             SectorSize = cfg->GetSectorSize();

@@ -315,13 +315,29 @@ namespace NKikimr::NPDisk {
             const ui64 requiredBytes = 2 * Cfg->MaxMetadataMegabytes * 1_MB; // double the number because we have to store old and current meta
 
             // allocate more metadata chunks to satisfy config requirements
-            size_t chunkIdx = ChunkState.size();
-            while (chunkIdx > 0 && metadataBytes < requiredBytes) {
-                if (TChunkState& state = ChunkState[--chunkIdx]; !IsOwnerAllocated(state.OwnerId)) {
-                    state.OwnerId = OwnerMetadata;
-                    state.CommitState = TChunkState::DATA_RESERVED;
-                    metadataChunks.push_back(chunkIdx);
-                    metadataBytes += chunkSize;
+            if (auto* ctl = BlockDevice ? BlockDevice->GetFileSetControl() : nullptr) {
+                const auto& geometry = ctl->GetGeometry();
+                const ui32 metaBegin = geometry.SystemChunks + geometry.LogChunks;
+                const ui32 metaEnd = metaBegin + geometry.MetadataChunks;
+                for (ui32 chunkIdx = metaBegin; chunkIdx < metaEnd && chunkIdx < ChunkState.size(); ++chunkIdx) {
+                    if (TChunkState& state = ChunkState[chunkIdx]; !IsOwnerAllocated(state.OwnerId) || state.OwnerId == OwnerMetadata) {
+                        state.OwnerId = OwnerMetadata;
+                        state.CommitState = TChunkState::DATA_RESERVED;
+                        if (Find(metadataChunks.begin(), metadataChunks.end(), chunkIdx) == metadataChunks.end()) {
+                            metadataChunks.push_back(chunkIdx);
+                            metadataBytes += chunkSize;
+                        }
+                    }
+                }
+            } else {
+                size_t chunkIdx = ChunkState.size();
+                while (chunkIdx > 0 && metadataBytes < requiredBytes) {
+                    if (TChunkState& state = ChunkState[--chunkIdx]; !IsOwnerAllocated(state.OwnerId)) {
+                        state.OwnerId = OwnerMetadata;
+                        state.CommitState = TChunkState::DATA_RESERVED;
+                        metadataChunks.push_back(chunkIdx);
+                        metadataBytes += chunkSize;
+                    }
                 }
             }
         }
@@ -653,6 +669,15 @@ namespace NKikimr::NPDisk {
                 const ui64 metadataSize = write.Metadata.size();
                 const ui32 slotSize = Format.ChunkSize / (2 * Format.SectorSize) * Format.SectorSize - sizeof(TMetadataHeader);
                 const ui32 numSlotsRequired = Max<ui32>(1, (metadataSize + slotSize - 1) / slotSize);
+                if (BlockDevice && BlockDevice->GetFileSetControl() && numSlotsRequired > formatted.Slots.size() / 2) {
+                    if (rejectUnlessAlreadyStored(Format.Guid)) {
+                        YDB_LOG_P_LOG(PRI_ERROR, "ProcessWriteMetadata (formatted): metadata exceeds the half-slot limit",
+                            {"marker", "BPD01"},
+                            {"required", numSlotsRequired},
+                            {"slots", formatted.Slots.size()});
+                    }
+                    return false;
+                }
 
                 // find free slots to store metadata
                 std::vector<NMeta::TSlotKey> freeSlotKeys;
@@ -717,8 +742,12 @@ namespace NKikimr::NPDisk {
                     rawDeviceSize = Cfg->SectorMap->GetDeviceSize();
                 } else {
                     try {
-                        bool isBlockDevice = false;
-                        DetectFileParameters(Cfg->Path, rawDeviceSize, isBlockDevice);
+                        if (BlockDevice && BlockDevice->GetFileSetControl()) {
+                            rawDeviceSize = BlockDevice->GetFileSetControl()->GetUnformattedSize();
+                        } else {
+                            bool isBlockDevice = false;
+                            DetectFileParameters(Cfg->Path, rawDeviceSize, isBlockDevice);
+                        }
                     } catch (const std::exception&) {
                         rawDeviceSize = 0;
                     }
@@ -900,7 +929,9 @@ namespace NKikimr::NPDisk {
             const size_t payloadSize = Min<size_t>(slotSize, metadataSize - offset);
             TRcBuf payload = CreateMetadataPayload(metadata, offset, payloadSize, format.SectorSize,
                 format.ChunkKey, 1, i, numSlotsRequired, (ui64*)(void*)&format.ChunkKey);
-            BlockDevice->PwriteSync(payload.data(), payload.size(), format.Offset(key.ChunkIdx, key.OffsetInSectors), {}, nullptr);
+            if (!BlockDevice->PwriteSync(payload.data(), payload.size(), format.Offset(key.ChunkIdx, key.OffsetInSectors), {}, nullptr)) {
+                return false;
+            }
         }
 
         return true;

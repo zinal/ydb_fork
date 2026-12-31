@@ -1002,23 +1002,27 @@ protected:
             SpdkState = factory->CreateSpdkState();
         }
 
+        ui32 tryAgainAttempts = 0;
+        constexpr ui32 maxTryAgainAttempts = 8;
         while (true) {
             EIoResult ret = IoContext->Setup(MaxEvents, Flags & TDeviceMode::LockFile);
             if (ret == EIoResult::Ok) {
                 IsFileOpened = true;
                 break;
-            } else if (ret == EIoResult::FileOpenError || ret == EIoResult::FileLockError) {
-                IsFileOpened = false;
-                if (ret == EIoResult::FileOpenError) {
-                    LastWarning = "got EIoResult::FileOpenError from IoContext->Setup";
-                } else if (ret == EIoResult::FileLockError) {
-                    LastWarning = "got EIoResult::FileLockError from IoContext->Setup";
-                }
-                break;
-            } else if (ret == EIoResult::TryAgain) {
+            } else if (ret == EIoResult::TryAgain && tryAgainAttempts + 1 < maxTryAgainAttempts) {
+                ++tryAgainAttempts;
+                Sleep(TDuration::MilliSeconds(50));
                 continue;
             } else {
-                Y_FAIL_S(IoContext->GetPDiskInfo() << " Error initing IoContext: " << ret);
+                IsFileOpened = false;
+                TString reason = IoContext->GetErrorReason();
+                if (!reason) {
+                    reason = TStringBuilder() << "IoContext->Setup failed, result# " << ret
+                        << " errno# " << IoContext->GetLastErrno()
+                        << " strerror# " << strerror(IoContext->GetLastErrno());
+                }
+                LastWarning = reason;
+                break;
             }
         }
 
@@ -1068,6 +1072,14 @@ protected:
         str << " LastWarning# " << LastWarning.Quote();
         str << " LastErrno# " << IoContext->GetLastErrno();
         return str.Str();
+    }
+
+    TString GetErrorReason() const override {
+        return LastWarning;
+    }
+
+    NPDisk::IFileSetControl *GetFileSetControl() override {
+        return IoContext ? IoContext->GetFileSetControl() : nullptr;
     }
 
     void IncrementMonInFlight(IAsyncIoOperation::EType type, ui32 size) {
@@ -1139,16 +1151,20 @@ protected:
         }
     }
 
-    void PreadSync(void *data, ui32 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) override {
+    bool PreadSync(void *data, ui32 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) override {
         TSignalEvent doneEvent;
-        PreadAsync(data, size, offset, new TCompletionSignal(&doneEvent), reqId, traceId);
+        EIoResult result = EIoResult::Unknown;
+        PreadAsync(data, size, offset, new TCompletionSignal(&doneEvent, &result), reqId, traceId);
         doneEvent.WaitI();
+        return result == EIoResult::Ok;
     }
 
-    void PwriteSync(const void *data, ui64 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) override {
+    bool PwriteSync(const void *data, ui64 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) override {
         TSignalEvent doneEvent;
-        PwriteAsync(data, size, offset, new TCompletionSignal(&doneEvent), reqId, traceId);
+        EIoResult result = EIoResult::Unknown;
+        PwriteAsync(data, size, offset, new TCompletionSignal(&doneEvent, &result), reqId, traceId);
         doneEvent.WaitI();
+        return result == EIoResult::Ok;
     }
 
     void TrimSync(ui64 size, ui64 offset) override {

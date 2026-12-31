@@ -2,11 +2,14 @@
 #include "blobstorage_pdisk_actorsystem_creator.h"
 #include "blobstorage_pdisk_ut.h"
 #include "blobstorage_pdisk_ut_helpers.h"
+#include "blobstorage_pdisk_fileset.h"
 
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/core/util/random.h>
 
 #include <util/folder/dirut.h>
+#include <util/folder/path.h>
+#include <util/system/fs.h>
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
 
@@ -86,6 +89,13 @@ void FormatPDiskForTest(TString path, ui64 guid, ui32& chunkSize, ui64 diskSize,
     options.EnableSectorEncryption = enableSectorEncryption;
     options.ForceRandomizeMagic = forceRandomizeMagic;
     options.PhysicalChunkSizeBytes = physicalChunkSize;
+    if (!sectorMap && NFs::Exists(path) && TFsPath(path).IsDirectory()) {
+        ObliterateFileSet(path);
+        options.FileSetLogicalSize = diskSize;
+        if (!options.PhysicalChunkSizeBytes) {
+            options.PhysicalChunkSizeBytes = 32u << 20;
+        }
+    }
 
     try {
         FormatPDisk(path, diskSize, 4 << 10, chunkSize, guid, chunkKey, logKey, sysLogKey,

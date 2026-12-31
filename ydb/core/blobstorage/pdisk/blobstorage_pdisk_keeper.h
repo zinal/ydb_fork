@@ -24,6 +24,7 @@ protected:
 
     TFreeChunks UntrimmedFreeChunks; // Untrimmed free chunk list for fast deallocation
     TFreeChunks TrimmedFreeChunks; // Trimmed free chunk list for fast allocation
+    TDeque<TChunkIdx> FileSetLogFreeChunks;
 
     TChunkTracker ChunkTracker;
 
@@ -37,6 +38,19 @@ public:
         , TrimmedFreeChunks(Mon.FreeChunks, cfg->SortFreeChunksPerItems)
         , ChunkTracker()
     {}
+
+    void SetFileSetLogRange(ui32 begin, ui32 end) {
+        FileSetLogBegin = begin;
+        FileSetLogEnd = end;
+    }
+
+    bool IsFileSetLogChunk(TChunkIdx chunkIdx) const {
+        return FileSetLogEnd && chunkIdx >= FileSetLogBegin && chunkIdx < FileSetLogEnd;
+    }
+
+    void InitialPushLogFree(TChunkIdx chunkIdx) {
+        FileSetLogFreeChunks.push_back(chunkIdx);
+    }
 
     //
     // Initialization
@@ -118,9 +132,39 @@ public:
       return ChunkTracker.GetTotalHardLimit();
     }
 
+    bool ChargeOwner(TOwner owner, ui32 chunkCount, TString &outErrorReason) {
+        return ChunkTracker.TryAllocate(owner, chunkCount, outErrorReason);
+    }
+
+    void ReleaseCharge(TOwner owner, ui32 chunkCount) {
+        ChunkTracker.Release(owner, chunkCount);
+    }
+
+    TVector<TChunkIdx> PopReadyChunks(ui32 chunkCount, TString &outErrorReason) {
+        TVector<TChunkIdx> chunks;
+        chunks.resize(chunkCount);
+        for (ui32 i = 0; i < chunkCount; ++i) {
+            TChunkIdx idx = PopFree(outErrorReason);
+            if (idx == 0) {
+                for (ui32 f = 0; f < i; ++f) {
+                    UntrimmedFreeChunks.Push(chunks[f]);
+                }
+                return {};
+            }
+            chunks[i] = idx;
+        }
+        return chunks;
+    }
+
+    void ResizeUserPool(i64 pool) {
+        ChunkTracker.ResizeUserPool(pool);
+    }
+
     TChunkIdx PopOwnerFreeChunk(TOwner owner, TString &outErrorReason) {
         if (ChunkTracker.TryAllocate(owner, 1, outErrorReason)) {
-            TChunkIdx idx = PopFree(outErrorReason);
+            TChunkIdx idx = (FileSetLogEnd && (owner == OwnerSystem || owner == OwnerCommonStaticLog))
+                ? PopLogFree(outErrorReason)
+                : PopFree(outErrorReason);
             if (idx == 0) {
                 ChunkTracker.Release(owner, 1);
             }
@@ -128,6 +172,18 @@ public:
         } else {
             return 0;
         }
+    }
+
+    TChunkIdx PopOwnerFreeChunkForRestart(TOwner owner, TString &outErrorReason) {
+        TChunkIdx idx = PopOwnerFreeChunk(owner, outErrorReason);
+        if (idx) {
+            return idx;
+        }
+        idx = FileSetLogEnd ? PopLogFree(outErrorReason) : PopFree(outErrorReason);
+        if (idx) {
+            ChunkTracker.TryAllocateLogRestartReserve(outErrorReason);
+        }
+        return idx;
     }
 
     TVector<TChunkIdx> PopOwnerFreeChunks(TOwner owner, ui32 chunkCount, TString &outErrorReason) {
@@ -151,7 +207,11 @@ public:
 
     void PushFreeOwnerChunk(TOwner owner, TChunkIdx chunkIdx) {
         Y_VERIFY(chunkIdx != 0);
-        UntrimmedFreeChunks.Push(chunkIdx);
+        if (IsFileSetLogChunk(chunkIdx)) {
+            FileSetLogFreeChunks.push_back(chunkIdx);
+        } else {
+            UntrimmedFreeChunks.Push(chunkIdx);
+        }
         ChunkTracker.Release(owner, 1);
     }
 
@@ -286,6 +346,18 @@ protected:
         return chunkIdx;
     }
 
+    TChunkIdx PopLogFree(TString &outErrorReason) {
+        if (FileSetLogFreeChunks.empty()) {
+            outErrorReason = "Can't pop a FileSet log chunk. Marker# BPK10";
+            return 0;
+        }
+        TChunkIdx chunkIdx = FileSetLogFreeChunks.front();
+        FileSetLogFreeChunks.pop_front();
+        return chunkIdx;
+    }
+
+    ui32 FileSetLogBegin = 0;
+    ui32 FileSetLogEnd = 0;
 };
 
 } // NPDisk

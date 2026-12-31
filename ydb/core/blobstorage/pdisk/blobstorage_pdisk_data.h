@@ -668,6 +668,7 @@ enum EFormatFlags {
     FormatFlagFormatInProgress = 1 << 7,  // Not implemented (Must be OFF for a formatted disk)
 
     FormatFlagPlainDataChunks = 1 << 8,  // Default is off, means "encrypted", for backward compatibility
+    FormatFlagFileSet = 1 << 9,
 };
 
 struct TDiskFormat {
@@ -715,6 +716,7 @@ struct TDiskFormat {
         isFirst = NText::OutFlag(isFirst, flags & FormatFlagEncryptData, "EncryptData", str);
         isFirst = NText::OutFlag(isFirst, flags & FormatFlagFormatInProgress, "FormatFlagFormatInProgress", str);
         isFirst = NText::OutFlag(isFirst, flags & FormatFlagPlainDataChunks, "FormatFlagPlainDataChunks", str);
+        isFirst = NText::OutFlag(isFirst, flags & FormatFlagFileSet, "FormatFlagFileSet", str);
         NText::OutFlag(isFirst, isFirst, "Unknown", str);
         return str.Str();
     }

@@ -10,6 +10,7 @@
 #include <ydb/core/control/lib/immediate_control_board_wrapper.h>
 #include <ydb/library/pdisk_io/aio.h>
 #include <ydb/library/pdisk_io/drivedata.h>
+#include <ydb/library/pdisk_io/fileset_control.h>
 #include <ydb/library/pdisk_io/sector_map.h>
 #include <ydb/library/actors/util/cpumask.h>
 
@@ -39,8 +40,9 @@ public:
     virtual int GetLastErrno() = 0;
 
     // Synchronous intefrace
-    virtual void PwriteSync(const void *data, ui64 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) = 0;
-    virtual void PreadSync(void *data, ui32 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) = 0;
+    // Return false if the write or read did not complete successfully.
+    virtual bool PwriteSync(const void *data, ui64 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) = 0;
+    virtual bool PreadSync(void *data, ui32 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) = 0;
     virtual void TrimSync(ui64 size, ui64 offset) = 0;
 
     // Asynchronous intefrace
@@ -69,6 +71,13 @@ public:
     // The caller owns the returned TFileHandle and is responsible for closing it.
     // Returns an invalid (not open) TFileHandle if the device does not support fd duplication (e.g. SectorMap).
     virtual TFileHandle DuplicateFd() = 0;
+
+    virtual NPDisk::IFileSetControl *GetFileSetControl() {
+        return nullptr;
+    }
+    virtual TString GetErrorReason() const {
+        return {};
+    }
 };
 
 class TPDisk;
